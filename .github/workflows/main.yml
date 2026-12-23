@@ -34,6 +34,7 @@ jobs:
         run: |
           chmod +x build_portable.sh
           ./build_portable.sh
+          .portable-build/venv/bin/python -m unittest -v test_execution.py
           test -s portable/PgIterativeGui
           file portable/PgIterativeGui
           cd portable
