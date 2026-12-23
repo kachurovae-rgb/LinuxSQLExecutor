@@ -16,6 +16,8 @@ from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
+from query_engine import QueryBuildError, build_chunk_query, choose_strategy
+
 try:
     import psycopg
 except ImportError:
@@ -31,7 +33,22 @@ else:
     APP_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = APP_DIR / "connections.json"
 PROGRESS_PATH = APP_DIR / "query_progress.json"
-STATE_VERSION = 1
+STATE_VERSION = 3
+
+STRATEGY_HELP = """АВТО
+Утилита анализирует SQL и выбирает стратегию. Простая выборка переводится в KEYSET. COUNT(*) обрабатывается как подсчёт уникальных значений базового курсора через BASE_KEY. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение.
+
+KEYSET — построчная выборка по уникальному курсору
+В исходный запрос добавляется условие «курсор больше последнего сохранённого значения», сортировка по курсору и ограничение блока. Подходит для SELECT с JOIN и WHERE. Курсор, например t.id, должен быть NOT NULL, сортируемым и уникальным на границе блока. Дополнительная строка считывается для проверки границы: при обнаружении неуникальности прогресс не меняется.
+
+BASE_KEY — уникальные базовые ключи
+Предназначен для соединений один-ко-многим и подсчёта уникальных t.id. Значения курсора группируются, поэтому несколько подходящих записей doer дают один базовый id. Для исходного COUNT(*) результатом является количество уникальных ключей. Для исходной выборки сохраняется одна строка на ключ; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
+
+CUSTOM_CHUNK — пользовательский шаблон блока
+Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Служебные поля в выгрузку не попадают. Корректность семантики разбиения обеспечивает автор шаблона.
+
+SNAPSHOT — произвольный SQL одним проходом
+Запрос не преобразуется и выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Это сохраняет исходную семантику, но не сокращает работу PostgreSQL. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение. Для строгой устойчивости таких тяжёлых запросов требуется primary, статичная копия или настройка recovery на реплике."""
 
 
 def normalize_sql(text: str) -> str:
@@ -49,6 +66,16 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def write_count_result(path: Path, total_count: int) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        stream.write("count(*)\n")
+        stream.write(f"{total_count}\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -137,13 +164,7 @@ class SqlErrorDialog(tk.Toplevel):
 
 
 class Application:
-    DEFAULT_SQL = """SELECT t.id, d.partyid, d.\"role\"
-FROM tran_2026_12_07 AS t
-JOIN doer AS d ON t.id = d.tranid
-WHERE t.kind = 'Cash'
-  AND d.\"role\" = 'Phase1Interface'
-  AND d.partyid = '55'
-ORDER BY t.id"""
+    DEFAULT_SQL = ""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -177,6 +198,12 @@ ORDER BY t.id"""
         self.chunk_var = tk.StringVar(value="5000")
         self.delay_var = tk.StringVar(value="30")
         self.retries_var = tk.StringVar(value="20")
+        self.mode_var = tk.StringVar(value="Авто")
+        self.cursor_var = tk.StringVar(value="t.id")
+        self.start_after_var = tk.StringVar()
+        self.strategy_description_var = tk.StringVar(
+            value="Автоматический анализ SQL и выбор безопасной стратегии."
+        )
         self.status_var = tk.StringVar(value="Готово")
         self.result_var = tk.StringVar()
 
@@ -272,8 +299,8 @@ ORDER BY t.id"""
         ttk.Label(
             sql_frame,
             text=(
-                "SELECT, WITH или count(). Для постраничной выборки добавьте "
-                "детерминированный ORDER BY по уникальным полям."
+                "Вставьте SQL-запрос. В режиме «Авто» утилита выберет стратегию "
+                "и объяснит выбор перед выполнением."
             ),
             foreground="#444444",
         ).pack(anchor="w", pady=(0, 5))
@@ -285,23 +312,58 @@ ORDER BY t.id"""
 
         parameters = ttk.LabelFrame(container, text="Параметры выполнения", padding=10)
         parameters.pack(fill="x")
-        ttk.Label(parameters, text="Записей в проходе (CHUNK_SIZE):").grid(
+        ttk.Label(parameters, text="Записей на блок:").grid(
             row=0, column=0, sticky="w", padx=(0, 6)
         )
         ttk.Entry(parameters, textvariable=self.chunk_var, width=12).grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(parameters, text="Пауза, сек. (DELAY_SECONDS):").grid(
+        ttk.Label(parameters, text="Пауза после ошибки, сек.:").grid(
             row=0, column=2, sticky="w", padx=(20, 6)
         )
         ttk.Entry(parameters, textvariable=self.delay_var, width=12).grid(
             row=0, column=3, sticky="w"
         )
-        ttk.Label(parameters, text="Повторов блока (MAX_RETRIES):").grid(
+        ttk.Label(parameters, text="Повторов блока:").grid(
             row=0, column=4, sticky="w", padx=(20, 6)
         )
         ttk.Entry(parameters, textvariable=self.retries_var, width=12).grid(
             row=0, column=5, sticky="w"
+        )
+
+        ttk.Label(parameters, text="Режим:").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
+        )
+        ttk.Combobox(
+            parameters,
+            textvariable=self.mode_var,
+            values=("Авто", "KEYSET", "BASE_KEY", "CUSTOM_CHUNK", "SNAPSHOT"),
+            state="readonly",
+            width=12,
+        ).grid(row=1, column=1, sticky="w", pady=(10, 0))
+        ttk.Label(parameters, text="SQL-курсор (например, t.id):").grid(
+            row=1, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
+        )
+        ttk.Entry(parameters, textvariable=self.cursor_var, width=20).grid(
+            row=1, column=3, sticky="w", pady=(10, 0)
+        )
+        ttk.Label(parameters, text="Начать после значения:").grid(
+            row=1, column=4, sticky="w", padx=(20, 6), pady=(10, 0)
+        )
+        ttk.Entry(parameters, textvariable=self.start_after_var, width=20).grid(
+            row=1, column=5, sticky="w", pady=(10, 0)
+        )
+        ttk.Label(
+            parameters,
+            textvariable=self.strategy_description_var,
+            wraplength=760,
+            foreground="#444444",
+        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
+        ttk.Button(
+            parameters, text="Подробное описание", command=self.show_strategy_help
+        ).grid(row=2, column=5, sticky="e", pady=(10, 0))
+        self.mode_var.trace_add(
+            "write", lambda *_args: self.update_strategy_description()
         )
 
         controls = ttk.Frame(container)
@@ -328,6 +390,30 @@ ORDER BY t.id"""
             log_frame, height=9, state="disabled", wrap="word", font=("TkFixedFont", 9)
         )
         self.log_text.pack(fill="both", expand=True)
+
+    def update_strategy_description(self) -> None:
+        descriptions = {
+            "Авто": "Автоматический анализ SQL и выбор безопасной стратегии.",
+            "KEYSET": "Построчная выгрузка по уникальному сортируемому курсору без OFFSET.",
+            "BASE_KEY": "Одна запись на базовый ключ; COUNT(*) считает уникальные ключи без дублей JOIN.",
+            "CUSTOM_CHUNK": "Пользовательский SQL-шаблон с параметрами блока и служебным курсором.",
+            "SNAPSHOT": "Любой SQL одним проходом; перед запуском выводится предупреждение.",
+        }
+        self.strategy_description_var.set(descriptions[self.mode_var.get()])
+
+    def show_strategy_help(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Описание стратегий выполнения")
+        dialog.geometry("900x650")
+        dialog.minsize(650, 450)
+        dialog.transient(self.root)
+        text = scrolledtext.ScrolledText(
+            dialog, wrap="word", font=("TkDefaultFont", 10), padx=12, pady=12
+        )
+        text.pack(fill="both", expand=True)
+        text.insert("1.0", STRATEGY_HELP)
+        text.configure(state="disabled")
+        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).pack(pady=10)
 
     def refresh_profile_list(self) -> None:
         names = sorted(self.profiles)
@@ -422,7 +508,8 @@ ORDER BY t.id"""
         except ValueError:
             messagebox.showwarning(
                 "Параметры",
-                "CHUNK_SIZE должен быть > 0; DELAY_SECONDS и MAX_RETRIES — ≥ 0.",
+                "Число записей на блок должно быть больше нуля; "
+                "пауза и число повторов — неотрицательными числами.",
                 parent=self.root,
             )
             return None
@@ -433,6 +520,9 @@ ORDER BY t.id"""
             "host": self.host_var.get().strip(),
             "port": int(self.port_var.get()),
             "database": self.database_var.get().strip(),
+            "mode": self.mode_var.get(),
+            "cursor": self.cursor_var.get().strip(),
+            "start_after": self.start_after_var.get().strip(),
         }
 
     def prepare_progress(
@@ -453,7 +543,10 @@ ORDER BY t.id"""
                 return None
             return None, False
 
-        same_query = state.get("identity") == identity
+        same_query = (
+            state.get("version") == STATE_VERSION
+            and state.get("identity") == identity
+        )
         output_file = Path(str(state.get("output_file", "")))
         output_exists = output_file.is_file()
 
@@ -511,6 +604,55 @@ ORDER BY t.id"""
         if settings is None:
             return
         chunk_size, delay, max_retries = settings
+        cursor_expression = self.cursor_var.get().strip()
+        start_after = self.start_after_var.get().strip()
+        selected_mode = self.mode_var.get()
+
+        if selected_mode == "Авто":
+            choice = choose_strategy(query, cursor_expression, chunk_size)
+            strategy = choice.strategy
+            strategy_reason = choice.reason
+        else:
+            strategy = {
+                "KEYSET": "keyset",
+                "BASE_KEY": "base_key",
+                "CUSTOM_CHUNK": "custom",
+                "SNAPSHOT": "snapshot",
+            }[selected_mode]
+            strategy_reason = f"Пользователь вручную выбрал стратегию {selected_mode}."
+
+        requested_mode = strategy
+        if strategy == "custom":
+            if ":last_key" not in query or ":chunk_size" not in query:
+                messagebox.showwarning(
+                    "CUSTOM_CHUNK",
+                    "Шаблон должен содержать параметры :last_key и :chunk_size. "
+                    "Откройте подробное описание стратегии.",
+                    parent=self.root,
+                )
+                return
+        elif strategy != "snapshot":
+            try:
+                build_chunk_query(
+                    query, requested_mode, cursor_expression, start_after, chunk_size
+                )
+            except QueryBuildError as error:
+                messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
+                return
+        else:
+            warning = (
+                "Внимание! Запрос будет выполнен одним проходом.\n\n"
+                + strategy_reason
+                + "\n\nCHUNK_SIZE не сократит работу PostgreSQL. При ошибке 40001 "
+                "весь запрос начнётся заново. Продолжить?"
+            )
+            if not messagebox.askokcancel(
+                "Внимание! Запрос будет выполнен одним проходом.",
+                warning,
+                parent=self.root,
+            ):
+                return
+
         identity = self.connection_identity(query)
         prepared = self.prepare_progress(identity)
         if prepared is None:
@@ -528,8 +670,14 @@ ORDER BY t.id"""
             "chunk_size": chunk_size,
             "delay": delay,
             "max_retries": max_retries,
+            "requested_mode": requested_mode,
+            "strategy": strategy,
+            "strategy_reason": strategy_reason,
+            "cursor_expression": cursor_expression,
+            "start_after": start_after,
         }
 
+        self.log(f"Стратегия {strategy.upper()}: {strategy_reason}")
         self.result_var.set("")
         self.stop_event.clear()
         self.set_running(True)
@@ -639,7 +787,16 @@ ORDER BY t.id"""
         saved_state: dict[str, Any] | None,
         resume: bool,
     ) -> None:
+        strategy = config.get("strategy", "keyset")
+        if strategy == "custom":
+            self.execute_custom(config, saved_state, resume)
+            return
+        if strategy == "snapshot":
+            self.execute_snapshot(config)
+            return
+
         connection = None
+        output = None
         output_file: Path | None = None
         stopped = False
 
@@ -649,106 +806,218 @@ ORDER BY t.id"""
             chunk_size = config["chunk_size"]
             delay = config["delay"]
             max_retries = config["max_retries"]
+            requested_mode = config["requested_mode"]
+            cursor_expression = config["cursor_expression"]
 
             if resume and saved_state is not None:
+                if saved_state.get("version") != STATE_VERSION:
+                    raise QueryBuildError(
+                        "Сохранённый прогресс относится к старой OFFSET-версии. "
+                        "Запустите запрос заново без восстановления."
+                    )
                 output_file = Path(saved_state["output_file"])
-                offset = int(saved_state["offset"])
-                rows_written = int(saved_state["rows_written"])
-                header_written = bool(saved_state["header_written"])
+                last_cursor = saved_state.get("last_cursor")
+                rows_written = int(saved_state.get("rows_written", 0))
+                total_count = int(saved_state.get("total_count", 0))
+                keys_processed = int(saved_state.get("keys_processed", 0))
+                header_written = bool(saved_state.get("header_written", False))
                 self.emit(
                     "log",
-                    f"Продолжение: OFFSET {offset}, ранее сохранено строк {rows_written}.",
+                    f"Продолжение после курсора {last_cursor}; "
+                    f"строк={rows_written}, count={total_count}.",
                 )
             else:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 output_file = APP_DIR / f"query_result_{stamp}.txt"
-                offset = 0
+                last_cursor = config["start_after"] or None
                 rows_written = 0
+                total_count = 0
+                keys_processed = 0
                 header_written = False
 
             assert output_file is not None
-            mode = "a" if resume else "w"
             retries = 0
+            actual_mode = saved_state.get("mode") if resume and saved_state else None
+            source_is_count = (
+                bool(saved_state.get("source_is_count", False))
+                if resume and saved_state
+                else False
+            )
+            resources_initialized = False
+            writer = None
 
-            with output_file.open(mode, encoding="utf-8", newline="") as output:
-                writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+            while not self.stop_event.is_set():
+                chunk = build_chunk_query(
+                    query,
+                    requested_mode,
+                    cursor_expression,
+                    "" if last_cursor is None else str(last_cursor),
+                    chunk_size,
+                )
+                if actual_mode is None:
+                    actual_mode = chunk.mode
+                    source_is_count = chunk.source_is_count
+                elif actual_mode != chunk.mode:
+                    raise QueryBuildError("Тип запроса не совпадает с сохранённым прогрессом.")
 
-                while not self.stop_event.is_set():
-                    if connection is None:
-                        self.emit("status", "Подключение к PostgreSQL…")
-                        connection = self.connect(config)
-                        self.emit("log", "Подключение установлено.")
-
-                    wrapped_query = (
-                        "SELECT * FROM (\n"
-                        + query
-                        + "\n) AS __pg_iterative_query LIMIT %s OFFSET %s"
+                if not resources_initialized:
+                    writes_rows = actual_mode == "select" or (
+                        actual_mode == "base_key" and not source_is_count
                     )
+                    if writes_rows:
+                        output = output_file.open(
+                            "a" if resume else "w", encoding="utf-8", newline=""
+                        )
+                        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+                    elif not resume:
+                        write_count_result(output_file, total_count)
+                    resources_initialized = True
 
-                    try:
-                        self.emit("status", f"Выполнение блока: OFFSET {offset}…")
-                        with connection.cursor() as cursor:
-                            cursor.execute(wrapped_query, (chunk_size, offset))
-                            rows = cursor.fetchall()
-                            description = cursor.description
-                    except Exception as error:
-                        if self.stop_event.is_set():
+                if connection is None:
+                    self.emit("status", "Подключение к PostgreSQL…")
+                    connection = self.connect(config)
+                    self.emit("log", "Подключение установлено.")
+
+                cursor_label = "начало" if last_cursor is None else str(last_cursor)
+                self.emit(
+                    "status",
+                    f"{actual_mode.upper()}: блок после курсора {cursor_label}…",
+                )
+
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute(chunk.sql, chunk.parameters)
+                        rows = cursor.fetchall()
+                        description = cursor.description
+                except Exception as error:
+                    if self.stop_event.is_set():
+                        stopped = True
+                        break
+
+                    sqlstate = getattr(error, "sqlstate", None)
+                    if sqlstate == "40001" and retries < max_retries:
+                        retries += 1
+                        self.emit(
+                            "log",
+                            f"SQLSTATE 40001: повтор того же курсора {cursor_label}; "
+                            f"попытка {retries}/{max_retries} через {delay} сек.",
+                        )
+                        self.close_connection(connection)
+                        connection = None
+                        if self.stop_event.wait(delay):
                             stopped = True
                             break
+                        continue
+                    raise
 
-                        sqlstate = getattr(error, "sqlstate", None)
-                        if sqlstate == "40001" and retries < max_retries:
-                            retries += 1
-                            self.emit(
-                                "log",
-                                "SQLSTATE 40001: блок будет повторён "
-                                f"{retries}/{max_retries} через {delay} сек.",
+                retries = 0
+                finished = False
+
+                if actual_mode == "base_key":
+                    received_keys = len(rows)
+                    if received_keys:
+                        if rows[-1][0] is None:
+                            raise QueryBuildError("Базовый курсор вернул NULL.")
+                        last_cursor = str(rows[-1][0])
+                    finished = received_keys < chunk_size
+
+                    if source_is_count:
+                        total_count += received_keys
+                        write_count_result(output_file, total_count)
+                    else:
+                        if not header_written:
+                            columns = [column.name for column in (description or [])]
+                            assert writer is not None
+                            writer.writerow(columns)
+                            header_written = True
+                        assert writer is not None
+                        for row in rows:
+                            writer.writerow([format_cell(value) for value in row])
+                        assert output is not None
+                        output.flush()
+                        os.fsync(output.fileno())
+                        rows_written += received_keys
+                    keys_processed += received_keys
+                    self.emit(
+                        "log",
+                        f"BASE_KEY: уникальных ключей={received_keys}; "
+                        f"всего={total_count if source_is_count else rows_written}; "
+                        f"последний курсор={last_cursor}.",
+                    )
+                elif actual_mode == "count":
+                    received_keys = len(rows)
+                    if received_keys:
+                        block_count = sum(int(row[1]) for row in rows)
+                        total_count += block_count
+                        keys_processed += received_keys
+                        last_cursor = str(rows[-1][0])
+                        self.emit(
+                            "log",
+                            f"COUNT: ключей={received_keys}, строк в блоке={block_count}; "
+                            f"всего={total_count}; последний курсор={last_cursor}.",
+                        )
+                    finished = received_keys < chunk_size
+                    write_count_result(output_file, total_count)
+                else:
+                    # A lookahead row proves that the next cursor differs from the
+                    # last cursor being checkpointed. Otherwise duplicates may remain.
+                    has_more = len(rows) > chunk_size
+                    chunk_rows = rows[:chunk_size]
+                    finished = not has_more
+
+                    if chunk_rows:
+                        new_cursor = chunk_rows[-1][-1]
+                        if new_cursor is None:
+                            raise QueryBuildError("Курсор вернул NULL; выберите NOT NULL курсор.")
+                        if has_more and rows[chunk_size][-1] == new_cursor:
+                            raise QueryBuildError(
+                                f"Курсор {cursor_expression} не уникален на границе блока "
+                                f"(значение {new_cursor}). Увеличьте CHUNK_SIZE или "
+                                "выберите уникальный курсор. Прогресс не изменён."
                             )
-                            self.close_connection(connection)
-                            connection = None
-                            if self.stop_event.wait(delay):
-                                stopped = True
-                                break
-                            continue
-                        raise
-
-                    retries = 0
+                        last_cursor = str(new_cursor)
 
                     if not header_written:
-                        columns = [column.name for column in (description or [])]
+                        columns = [column.name for column in (description or [])[:-1]]
+                        assert writer is not None
                         writer.writerow(columns)
                         header_written = True
 
-                    for row in rows:
-                        writer.writerow([format_cell(value) for value in row])
+                    assert writer is not None
+                    for row in chunk_rows:
+                        writer.writerow([format_cell(value) for value in row[:-1]])
 
+                    assert output is not None
                     output.flush()
                     os.fsync(output.fileno())
-
-                    received = len(rows)
-                    offset += received
-                    rows_written += received
+                    received_rows = len(chunk_rows)
+                    rows_written += received_rows
                     self.emit(
                         "log",
-                        f"Блок: {received} строк; всего сохранено: {rows_written}.",
+                        f"Выборка: строк={received_rows}; всего={rows_written}; "
+                        f"последний курсор={last_cursor}.",
                     )
 
-                    state = {
-                        "version": STATE_VERSION,
-                        "identity": identity,
-                        "output_file": str(output_file),
-                        "offset": offset,
-                        "rows_written": rows_written,
-                        "header_written": header_written,
-                    }
-                    atomic_write_json(PROGRESS_PATH, state)
+                state = {
+                    "version": STATE_VERSION,
+                    "identity": identity,
+                    "mode": actual_mode,
+                    "source_is_count": source_is_count,
+                    "output_file": str(output_file),
+                    "last_cursor": last_cursor,
+                    "rows_written": rows_written,
+                    "total_count": total_count,
+                    "keys_processed": keys_processed,
+                    "header_written": header_written,
+                }
+                atomic_write_json(PROGRESS_PATH, state)
 
-                    if received < chunk_size:
-                        break
+                if finished:
+                    break
 
-                    if delay and self.stop_event.wait(delay):
-                        stopped = True
-                        break
+            if output is not None:
+                output.close()
+                output = None
 
             if stopped or self.stop_event.is_set():
                 self.emit("log", "Выполнение остановлено; прогресс сохранён.")
@@ -766,6 +1035,248 @@ ORDER BY t.id"""
                 ).strip()
             self.emit("error", (details, str(output_file) if output_file else ""))
         finally:
+            if output is not None:
+                output.close()
+            self.close_connection(connection)
+
+    def execute_custom(
+        self,
+        config: dict[str, Any],
+        saved_state: dict[str, Any] | None,
+        resume: bool,
+    ) -> None:
+        connection = None
+        output = None
+        output_file: Path | None = None
+        stopped = False
+        try:
+            identity = config["identity"]
+            query = identity["sql"]
+            chunk_size = config["chunk_size"]
+            delay = config["delay"]
+            max_retries = config["max_retries"]
+
+            if resume and saved_state is not None:
+                if saved_state.get("version") != STATE_VERSION:
+                    raise QueryBuildError("Прогресс относится к другой версии утилиты.")
+                output_file = Path(saved_state["output_file"])
+                last_cursor = saved_state.get("last_cursor")
+                total_count = int(saved_state.get("total_count", 0))
+                rows_written = int(saved_state.get("rows_written", 0))
+                chunk_offset = int(saved_state.get("chunk_offset", 0))
+                header_written = bool(saved_state.get("header_written", False))
+                aggregated = bool(saved_state.get("custom_aggregated", False))
+            else:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                output_file = APP_DIR / f"query_result_{stamp}.txt"
+                last_cursor = config["start_after"] or None
+                total_count = 0
+                rows_written = 0
+                chunk_offset = 0
+                header_written = False
+                aggregated = False
+
+            sql = query
+            for name in ("last_key", "chunk_size", "end_key", "chunk_offset"):
+                sql = sql.replace(f":{name}", f"%({name})s")
+
+            retries = 0
+            writer = None
+            while not self.stop_event.is_set():
+                if connection is None:
+                    self.emit("status", "Подключение к PostgreSQL…")
+                    connection = self.connect(config)
+                parameters = {
+                    "last_key": last_cursor,
+                    "chunk_size": chunk_size,
+                    "end_key": None,
+                    "chunk_offset": chunk_offset,
+                }
+                self.emit(
+                    "status",
+                    f"CUSTOM_CHUNK: блок после курсора {last_cursor or 'начало'}…",
+                )
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute(sql, parameters)
+                        rows = cursor.fetchall()
+                        description = cursor.description
+                except Exception as error:
+                    if self.stop_event.is_set():
+                        stopped = True
+                        break
+                    if getattr(error, "sqlstate", None) == "40001" and retries < max_retries:
+                        retries += 1
+                        self.emit(
+                            "log",
+                            f"SQLSTATE 40001: повтор пользовательского блока "
+                            f"{retries}/{max_retries} через {delay} сек.",
+                        )
+                        self.close_connection(connection)
+                        connection = None
+                        if self.stop_event.wait(delay):
+                            stopped = True
+                            break
+                        continue
+                    raise
+
+                retries = 0
+                if not rows:
+                    break
+                names = [column.name for column in (description or [])]
+                if "__chunk_key" not in names:
+                    raise QueryBuildError(
+                        "CUSTOM_CHUNK: результат обязан содержать поле __chunk_key."
+                    )
+                key_index = names.index("__chunk_key")
+                count_index = names.index("__chunk_count") if "__chunk_count" in names else None
+                finished_index = (
+                    names.index("__chunk_finished") if "__chunk_finished" in names else None
+                )
+                new_cursor = rows[-1][key_index]
+                if new_cursor is None:
+                    raise QueryBuildError("CUSTOM_CHUNK: __chunk_key не должен быть NULL.")
+                if last_cursor is not None and str(new_cursor) == str(last_cursor):
+                    raise QueryBuildError(
+                        "CUSTOM_CHUNK: новый __chunk_key совпадает с предыдущим; "
+                        "это привело бы к бесконечному циклу."
+                    )
+
+                aggregated = count_index is not None
+                if aggregated:
+                    total_count += sum(int(row[count_index] or 0) for row in rows)
+                    write_count_result(output_file, total_count)
+                else:
+                    if output is None:
+                        output = output_file.open(
+                            "a" if resume else "w", encoding="utf-8", newline=""
+                        )
+                        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+                    service = {"__chunk_key", "__chunk_count", "__chunk_finished"}
+                    data_indexes = [
+                        index for index, name in enumerate(names) if name not in service
+                    ]
+                    if not header_written:
+                        writer.writerow([names[index] for index in data_indexes])
+                        header_written = True
+                    for row in rows:
+                        writer.writerow(
+                            [format_cell(row[index]) for index in data_indexes]
+                        )
+                    output.flush()
+                    os.fsync(output.fileno())
+                    rows_written += len(rows)
+
+                last_cursor = str(new_cursor)
+                chunk_offset += len(rows)
+                finished = bool(finished_index is not None and rows[-1][finished_index])
+                state = {
+                    "version": STATE_VERSION,
+                    "identity": identity,
+                    "mode": "custom",
+                    "output_file": str(output_file),
+                    "last_cursor": last_cursor,
+                    "rows_written": rows_written,
+                    "total_count": total_count,
+                    "chunk_offset": chunk_offset,
+                    "header_written": header_written,
+                    "custom_aggregated": aggregated,
+                }
+                atomic_write_json(PROGRESS_PATH, state)
+                self.emit(
+                    "log",
+                    f"CUSTOM_CHUNK: строк={len(rows)}, последний курсор={last_cursor}.",
+                )
+                if finished:
+                    break
+
+            if output is not None:
+                output.close()
+                output = None
+            output_file.touch(exist_ok=True)
+            if stopped or self.stop_event.is_set():
+                self.emit("stopped", str(output_file))
+                return
+            PROGRESS_PATH.unlink(missing_ok=True)
+            self.emit("done", str(output_file))
+        except Exception as error:
+            self.emit(
+                "error",
+                (exception_details(error), str(output_file) if output_file else ""),
+            )
+        finally:
+            if output is not None:
+                output.close()
+            self.close_connection(connection)
+
+    def execute_snapshot(self, config: dict[str, Any]) -> None:
+        connection = None
+        output = None
+        output_file: Path | None = None
+        stopped = False
+        try:
+            query = config["identity"]["sql"]
+            chunk_size = config["chunk_size"]
+            delay = config["delay"]
+            max_retries = config["max_retries"]
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            output_file = APP_DIR / f"query_result_{stamp}.txt"
+            retries = 0
+
+            while not self.stop_event.is_set():
+                try:
+                    if connection is None:
+                        self.emit("status", "Подключение к PostgreSQL…")
+                        connection = self.connect(config)
+                    self.emit("status", "SNAPSHOT: выполнение всего запроса одним проходом…")
+                    with connection.cursor() as cursor:
+                        cursor.execute(query)
+                        description = cursor.description
+                        with output_file.open("w", encoding="utf-8", newline="") as output:
+                            writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+                            if description:
+                                writer.writerow([column.name for column in description])
+                            while True:
+                                rows = cursor.fetchmany(chunk_size)
+                                if not rows:
+                                    break
+                                for row in rows:
+                                    writer.writerow([format_cell(value) for value in row])
+                                output.flush()
+                            output.flush()
+                            os.fsync(output.fileno())
+                    break
+                except Exception as error:
+                    if self.stop_event.is_set():
+                        stopped = True
+                        break
+                    if getattr(error, "sqlstate", None) == "40001" and retries < max_retries:
+                        retries += 1
+                        self.emit(
+                            "log",
+                            f"SQLSTATE 40001: весь SNAPSHOT-запрос будет повторён "
+                            f"{retries}/{max_retries} через {delay} сек.",
+                        )
+                        self.close_connection(connection)
+                        connection = None
+                        if self.stop_event.wait(delay):
+                            stopped = True
+                            break
+                        continue
+                    raise
+
+            if stopped or self.stop_event.is_set():
+                self.emit("stopped", str(output_file))
+                return
+            self.emit("done", str(output_file))
+        except Exception as error:
+            self.emit(
+                "error",
+                (exception_details(error), str(output_file) if output_file else ""),
+            )
+        finally:
+            if output is not None:
+                output.close()
             self.close_connection(connection)
 
     def on_close(self) -> None:
