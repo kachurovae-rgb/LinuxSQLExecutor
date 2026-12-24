@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import json
+import math
 import os
 import queue
 import re
@@ -12,16 +14,18 @@ import sys
 import threading
 import tkinter as tk
 import traceback
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from uuid import UUID
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
 from query_engine import (
     QueryBuildError,
-    build_chunk_query,
-    build_snapshot_query,
+    RangeSpec,
+    build_keyset_query,
+    build_snapshot_query_with_range,
     choose_strategy,
     cursor_parameter,
 )
@@ -42,22 +46,25 @@ else:
     APP_DIR = Path(__file__).resolve().parent
 PROFILES_PATH = APP_DIR / "connections.json"
 PROGRESS_PATH = APP_DIR / "query_progress.json"
-STATE_VERSION = 3
+STATE_VERSION = 4
 
 STRATEGY_HELP = """АВТО
 Утилита анализирует SQL и выбирает стратегию. Простая выборка с указанным SQL-курсором переводится в KEYSET. COUNT(*) с указанным SQL-курсором обрабатывается как подсчёт уникальных значений базового курсора через BASE_KEY. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение.
 
 KEYSET — построчная выборка по уникальному курсору
-В исходный запрос добавляется условие «курсор больше последнего сохранённого значения», сортировка по курсору и ограничение блока. Подходит для SELECT с JOIN и WHERE. Курсор, например t.id, должен быть NOT NULL, сортируемым и уникальным на границе блока. Дополнительная строка считывается для проверки границы: при обнаружении неуникальности прогресс не меняется.
+В исходный запрос добавляется продолжение после последнего сохранённого значения или комбинации значений, сортировка по всем колонкам курсора и ограничение блока. Флажок «Составной SQL-курсор» открывает вторую колонку и кнопку «+» для добавления любого числа дополнительных колонок. Все поля изначально пустые, типы значений определяются автоматически из результата PostgreSQL. Колонки должны быть NOT NULL и сортируемыми, а их комбинация — уникальной на границе блока. Дополнительная строка проверяет границу: при неуникальности прогресс не меняется.
 
 BASE_KEY — уникальные базовые ключи
-Предназначен для соединений один-ко-многим и подсчёта уникальных t.id. Значения курсора группируются, поэтому несколько подходящих записей doer дают один базовый id. Для исходного COUNT(*) результатом является количество уникальных ключей. Для исходной выборки сохраняется одна строка на ключ; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
+Все колонки курсора группируются и сортируются в указанном порядке. Для исходного COUNT(*) результатом является количество уникальных значений или комбинаций. Для исходной выборки сохраняется одна строка на комбинацию; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
 
 CUSTOM_CHUNK — пользовательский шаблон блока
-Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Служебные поля в выгрузку не попадают. Корректность семантики разбиения обеспечивает автор шаблона.
+Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Динамический составной курсор в этой стратегии не применяется: логику курсора задаёт автор шаблона.
 
 SNAPSHOT — произвольный SQL одним проходом
-Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Если заданы границы курсора, они добавляются в основной SELECT перед GROUP BY или ORDER BY; для UNION/INTERSECT/EXCEPT их нужно внести вручную. Разбиения на блоки нет, поэтому работа PostgreSQL не сокращается. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение."""
+Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Если включён диапазон значений, его условие добавляется к указанной колонке в основном SELECT; для UNION/INTERSECT/EXCEPT границы нужно внести вручную. Разбиения на блоки нет. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение.
+
+ДИАПАЗОН ЗНАЧЕНИЙ
+Диапазон не зависит от колонок курсора. Пользователь указывает произвольную колонку, её тип и включённые начальную и/или конечную границы. При существующем WHERE добавляется AND, иначе — WHERE. В CUSTOM_CHUNK условие пишет автор шаблона, а :start_key и :end_key получают значения границ с выбранным типом."""
 
 
 STRATEGY_SHORT = {
@@ -69,7 +76,7 @@ STRATEGY_SHORT = {
 
 STRATEGY_DETAILS = {
     "KEYSET": """Как работает стратегия
-Утилита берёт небольшое количество записей, запоминает последнее значение курсора и следующую часть начинает строго после него. При ошибке повторяется только незавершённая часть.
+Утилита берёт небольшое количество записей, запоминает последнее значение или комбинацию значений курсора и следующую часть начинает строго после них. При ошибке повторяется только незавершённая часть. Флажок «Составной SQL-курсор» и кнопка «+» позволяют использовать любое число колонок; их типы определяются автоматически.
 
 Пример для курсора t.id
 Первая часть:
@@ -88,7 +95,7 @@ ORDER BY t.id
 LIMIT 1000;
 
 Важно
-Курсор должен быть заполнен и однозначно определять порядок. Если на границе части обнаружены одинаковые значения, утилита остановится, чтобы не пропустить строки.""",
+Все колонки курсора должны быть NOT NULL и сортируемыми, а их комбинация должна однозначно определять порядок. Если на границе части обнаружена повторяющаяся комбинация, утилита остановится, чтобы не пропустить строки.""",
     "BASE_KEY": """Как работает стратегия
 Сначала формируется часть уникальных базовых ключей. Затем учитываются только сами ключи, а не количество совпадений в связанной таблице.
 
@@ -126,7 +133,7 @@ LIMIT :chunk_size;
 
 Как читать этот шаблон
 1. При первом вызове :last_key равен NULL, поэтому условие продолжения не отсекает записи. После каждой непустой части утилита берёт __chunk_key из её последней строки и передаёт в следующий вызов.
-2. :start_key и :end_key — начальная и конечная границы из интерфейса. Они необязательны: NULL означает отсутствие границы. CAST приведён для числового t.id; для другого типа курсора укажите подходящий тип PostgreSQL.
+2. :start_key и :end_key — начальная и конечная границы из блока «Диапазон значений». Они необязательны: NULL означает отсутствие границы. Автор шаблона сам указывает колонку и условие; автоматической перезаписи CUSTOM_CHUNK нет. Выбранный тип диапазона определяет преобразование значений. CAST приведён для числового t.id; для другой колонки укажите подходящий тип PostgreSQL.
 3. GROUP BY t.id убирает дубли JOIN. Поле __chunk_count = 1 означает, что каждый уникальный t.id увеличивает итог на единицу. Утилита суммирует эти значения и записывает только итоговое число.
 4. ORDER BY t.id обязателен для стабильного порядка. LIMIT :chunk_size ограничивает часть значением «Записей на блок».
 5. Пустой результат завершает выполнение. Без __chunk_finished после последней непустой части может потребоваться ещё один вызов, который вернёт ноль строк.
@@ -144,11 +151,11 @@ __chunk_finished — необязательное логическое поле;
     "SNAPSHOT": """Как работает стратегия
 PostgreSQL выполняет запрос одним оператором и возвращает результат на одном снапшоте данных. Записей на блок здесь не ограничивает работу сервера: разбиения нет.
 
-Диапазон курсора
-Если задана начальная или конечная граница, утилита добавляет условие в основной SELECT. При существующем WHERE используется AND. Условие вставляется перед GROUP BY, HAVING, ORDER BY, LIMIT и другими завершающими конструкциями. Для UNION, INTERSECT и EXCEPT автоматическая вставка отклоняется: границы необходимо указать в каждой части вручную.
+Диапазон значений
+Если включён диапазон и задана начальная или конечная граница, утилита добавляет условие для указанной произвольной колонки в основной SELECT. При существующем WHERE используется AND. Условие вставляется перед GROUP BY, HAVING, ORDER BY, LIMIT и другими завершающими конструкциями. Для UNION, INTERSECT и EXCEPT автоматическая вставка отклоняется: границы необходимо указать в каждой части вручную.
 
 Типы значений
-String передаётся как текст, Number — как число, Date — как значение даты и времени PostgreSQL. Формат ввода даты: ДД.ММ.ГГГГ ЧЧ:ММ:СС. Время не отбрасывается.
+Тип относится только к колонке диапазона: String передаётся как текст, Number — как число, Date — как значение даты и времени PostgreSQL. Формат ввода даты: ДД.ММ.ГГГГ ЧЧ:ММ:СС. Время не отбрасывается. Типы значений самого курсора определяются автоматически.
 
 Что учесть
 Вся работа выполняется за один проход. При конфликте recovery запрос повторяется с начала с новым снапшотом.""", 
@@ -201,6 +208,117 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
+def encode_cursor_value(value: Any) -> dict[str, Any]:
+    """Serialize a native DB cursor value without asking the user for its type."""
+    if value is None:
+        raise QueryBuildError("Все значения SQL-курсора должны быть NOT NULL.")
+    if isinstance(value, bool):
+        return {"kind": "bool", "value": value}
+    if isinstance(value, int):
+        return {"kind": "int", "value": str(value)}
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise QueryBuildError("Числовой курсор должен быть конечным числом.")
+        return {"kind": "decimal", "value": str(value)}
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise QueryBuildError("Числовой курсор должен быть конечным числом.")
+        return {"kind": "float", "value": repr(value)}
+    if isinstance(value, datetime):
+        return {"kind": "datetime", "value": value.isoformat()}
+    if isinstance(value, date):
+        return {"kind": "date", "value": value.isoformat()}
+    if isinstance(value, UUID):
+        return {"kind": "uuid", "value": str(value)}
+    if isinstance(value, bytes):
+        return {"kind": "bytes", "value": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, str):
+        return {"kind": "string", "value": value}
+    raise QueryBuildError(
+        f"Тип значения курсора {type(value).__name__} не поддерживается для checkpoint. "
+        "Выберите сортируемую колонку с текстовым, числовым, датой, UUID или bytea-значением."
+    )
+
+
+def decode_cursor_value(payload: dict[str, Any]) -> Any:
+    kind = payload.get("kind")
+    value = payload.get("value")
+    try:
+        if kind == "bool":
+            return bool(value)
+        if kind == "int":
+            return int(value)
+        if kind == "decimal":
+            return Decimal(str(value))
+        if kind == "float":
+            return float(value)
+        if kind == "datetime":
+            return datetime.fromisoformat(str(value))
+        if kind == "date":
+            return date.fromisoformat(str(value))
+        if kind == "uuid":
+            return UUID(str(value))
+        if kind == "bytes":
+            return base64.b64decode(str(value), validate=True)
+        if kind == "string":
+            return str(value)
+    except (ValueError, TypeError, InvalidOperation) as error:
+        raise QueryBuildError("Не удалось восстановить значение курсора из checkpoint.") from error
+    raise QueryBuildError(f"Неизвестный тип значения курсора в checkpoint: {kind!r}.")
+
+
+def encode_cursor_values(values: tuple[Any, ...] | None) -> list[dict[str, Any]] | None:
+    if values is None:
+        return None
+    return [encode_cursor_value(value) for value in values]
+
+
+def decode_cursor_values(payload: Any) -> tuple[Any, ...] | None:
+    if payload is None:
+        return None
+    if not isinstance(payload, list):
+        raise QueryBuildError("Значения курсора в checkpoint имеют неверный формат.")
+    return tuple(decode_cursor_value(item) for item in payload)
+
+
+def restore_saved_cursor(saved_state: dict[str, Any]) -> tuple[Any, ...] | None:
+    version = saved_state.get("version")
+    if version == STATE_VERSION:
+        return decode_cursor_values(saved_state.get("last_cursor"))
+    if version == 3:
+        value = saved_state.get("last_cursor")
+        if value is None:
+            return None
+        legacy_type = saved_state.get("identity", {}).get("cursor_type", "String")
+        return (cursor_parameter(value, legacy_type),)
+    raise QueryBuildError("Сохранённый прогресс относится к неподдерживаемой версии утилиты.")
+
+
+def config_cursor_expressions(config: dict[str, Any]) -> tuple[str, ...]:
+    if "cursor_expressions" in config:
+        return tuple(config["cursor_expressions"])
+    legacy = config.get("cursor_expression", "").strip()
+    return (legacy,) if legacy else ()
+
+
+def config_range_spec(config: dict[str, Any]) -> RangeSpec:
+    expressions = config_cursor_expressions(config)
+    legacy_expression = config.get("cursor_expression", "")
+    expression = config.get("range_expression") or (
+        expressions[0] if expressions else legacy_expression
+    )
+    start = config.get("start_after", "")
+    end = config.get("end_key", "")
+    enabled = bool(config.get("range_enabled", bool(start or end)))
+    return RangeSpec(
+        expression=expression,
+        start_value=start,
+        end_value=end,
+        value_type=config.get("range_type", config.get("cursor_type", "String")),
+        enabled=enabled,
+    )
+
+
 def write_count_result(path: Path, total_count: int) -> None:
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with temporary.open("w", encoding="utf-8") as stream:
@@ -244,7 +362,7 @@ def build_snapshot_warning(
         )
     if has_range:
         warning += (
-            "\n\nЗаданный диапазон курсора будет добавлен в основной SELECT "
+            "\n\nЗаданный диапазон значений будет добавлен в основной SELECT "
             "и применён при выполнении."
         )
     if not is_count_star:
@@ -558,12 +676,15 @@ class Application:
 
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker: threading.Thread | None = None
+        self.connection_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
         self.connection_lock = threading.Lock()
         self.connection: Any = None
         self.running = False
         self.connecting = False
+        self.closing = False
         self.connection_collapsed = False
+        self.additional_cursor_rows: list[dict[str, Any]] = []
         self.parameter_controls: list[Any] = []
         self.connection_controls: list[Any] = []
         self.parameter_states: dict[str, str] = {}
@@ -589,9 +710,12 @@ class Application:
         self.retries_var = tk.StringVar(value="20")
         self.mode_var = tk.StringVar(value="Авто")
         self.cursor_var = tk.StringVar()
+        self.composite_cursor_var = tk.BooleanVar(value=False)
+        self.range_enabled_var = tk.BooleanVar(value=False)
+        self.range_column_var = tk.StringVar()
+        self.range_type_var = tk.StringVar(value="String")
         self.start_after_var = tk.StringVar()
         self.end_value_var = tk.StringVar()
-        self.cursor_type_var = tk.StringVar(value="Number")
         self.strategy_description_var = tk.StringVar(
             value="Автоматический анализ SQL и выбор безопасной стратегии."
         )
@@ -774,51 +898,88 @@ class Application:
             mode_controls, text="?", width=3, command=self.show_strategy_help
         )
         help_button.pack(side="left", padx=(5, 0))
-        ttk.Label(parameters, text="SQL-курсор (например, t.id):").grid(
+        ttk.Label(parameters, text="SQL-курсор:").grid(
             row=1, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
         )
-        cursor_entry = ttk.Entry(parameters, textvariable=self.cursor_var, width=20)
-        cursor_entry.grid(row=1, column=3, sticky="w", pady=(10, 0))
-        ttk.Label(parameters, text="Тип курсора:").grid(
-            row=1, column=4, sticky="w", padx=(20, 6), pady=(10, 0)
-        )
-        cursor_type_combo = ttk.Combobox(
+        cursor_entry = ttk.Entry(parameters, textvariable=self.cursor_var, width=24)
+        cursor_entry.grid(row=1, column=3, sticky="ew", pady=(10, 0))
+        self.composite_check = ttk.Checkbutton(
             parameters,
-            textvariable=self.cursor_type_var,
+            text="Составной SQL-курсор",
+            variable=self.composite_cursor_var,
+        )
+        self.composite_check.grid(
+            row=1, column=4, columnspan=2, sticky="w", padx=(20, 0), pady=(10, 0)
+        )
+
+        self.additional_cursor_frame = ttk.Frame(parameters)
+        self.additional_cursor_frame.grid(
+            row=2, column=0, columnspan=5, sticky="ew", pady=(6, 0)
+        )
+        self.add_cursor_button = ttk.Button(
+            parameters, text="+", width=3, command=self.add_cursor_component
+        )
+        self.add_cursor_button.grid(row=2, column=5, sticky="e", pady=(6, 0))
+
+        self.range_check = ttk.Checkbutton(
+            parameters,
+            text="Диапазон значений",
+            variable=self.range_enabled_var,
+        )
+        self.range_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.range_body = ttk.Frame(parameters)
+        self.range_body.grid(row=4, column=0, columnspan=6, sticky="ew", pady=(4, 0))
+        self.range_body.columnconfigure(1, weight=1)
+        self.range_body.columnconfigure(3, weight=1)
+
+        ttk.Label(self.range_body, text="Колонка таблицы:").grid(
+            row=0, column=0, sticky="w", padx=(0, 6), pady=2
+        )
+        range_column_entry = ttk.Entry(
+            self.range_body, textvariable=self.range_column_var, width=24
+        )
+        range_column_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Label(self.range_body, text="Тип колонки:").grid(
+            row=0, column=2, sticky="w", padx=(20, 6), pady=2
+        )
+        range_type_combo = ttk.Combobox(
+            self.range_body,
+            textvariable=self.range_type_var,
             values=("String", "Number", "Date"),
             state="readonly",
             width=12,
         )
-        cursor_type_combo.grid(row=1, column=5, sticky="w", pady=(10, 0))
+        range_type_combo.grid(row=0, column=3, sticky="w", pady=2)
 
-        ttk.Label(parameters, text="Начальное значение курсора:").grid(
-            row=2, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
+        ttk.Label(self.range_body, text="Начальное значение:").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=2
         )
         self.start_entry = PlaceholderEntry(
-            parameters,
+            self.range_body,
             textvariable=self.start_after_var,
             width=24,
             font=("TkFixedFont", 10),
             placeholder="dd.mm.yyyy hh24:mi:ss",
         )
-        self.start_entry.grid(row=2, column=1, sticky="w", pady=(10, 0))
-        ttk.Label(parameters, text="Конечное значение курсора:").grid(
-            row=2, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
+        self.start_entry.grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Label(self.range_body, text="Конечное значение:").grid(
+            row=1, column=2, sticky="w", padx=(20, 6), pady=2
         )
         self.end_entry = PlaceholderEntry(
-            parameters,
+            self.range_body,
             textvariable=self.end_value_var,
             width=24,
             font=("TkFixedFont", 10),
             placeholder="dd.mm.yyyy hh24:mi:ss",
         )
-        self.end_entry.grid(row=2, column=3, sticky="w", pady=(10, 0))
+        self.end_entry.grid(row=1, column=3, sticky="w", pady=2)
+
         ttk.Label(
             parameters,
             textvariable=self.strategy_description_var,
             wraplength=900,
             foreground="#444444",
-        ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(10, 0))
+        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(10, 0))
         self.parameter_controls = [
             chunk_entry,
             delay_entry,
@@ -826,16 +987,29 @@ class Application:
             mode_combo,
             help_button,
             cursor_entry,
-            cursor_type_combo,
+            self.composite_check,
+            self.add_cursor_button,
+            self.range_check,
+            range_column_entry,
+            range_type_combo,
             self.start_entry,
             self.end_entry,
         ]
         self.mode_var.trace_add(
             "write", lambda *_args: self.update_strategy_description()
         )
-        self.cursor_type_var.trace_add(
-            "write", lambda *_args: self.update_cursor_placeholders()
+        self.composite_cursor_var.trace_add(
+            "write", lambda *_args: self.update_composite_cursor()
         )
+        self.range_enabled_var.trace_add(
+            "write", lambda *_args: self.update_range_visibility()
+        )
+        self.range_type_var.trace_add(
+            "write", lambda *_args: self.update_range_placeholders()
+        )
+        self.additional_cursor_frame.grid_remove()
+        self.add_cursor_button.grid_remove()
+        self.range_body.grid_remove()
 
         controls = ttk.Frame(lower_frame)
         controls.pack(fill="x", pady=10)
@@ -861,7 +1035,84 @@ class Application:
             log_frame, height=7, state="disabled", wrap="word", font=("TkFixedFont", 9)
         )
         self.log_text.pack(fill="both", expand=True)
-        self.update_cursor_placeholders()
+        self.update_range_placeholders()
+
+    def update_composite_cursor(self) -> None:
+        enabled = self.composite_cursor_var.get()
+        if enabled:
+            if not self.additional_cursor_rows:
+                self.add_cursor_component()
+            self.additional_cursor_frame.grid()
+            self.add_cursor_button.grid()
+        else:
+            self.additional_cursor_frame.grid_remove()
+            self.add_cursor_button.grid_remove()
+
+    def add_cursor_component(self) -> None:
+        if self.running:
+            return
+        variable = tk.StringVar()
+        row_frame = ttk.Frame(self.additional_cursor_frame)
+        label = ttk.Label(row_frame)
+        entry = ttk.Entry(row_frame, textvariable=variable, width=28)
+        row: dict[str, Any] = {
+            "frame": row_frame,
+            "label": label,
+            "var": variable,
+            "entry": entry,
+        }
+        remove_button = ttk.Button(
+            row_frame,
+            text="−",
+            width=3,
+            command=lambda: self.remove_cursor_component(
+                self.additional_cursor_rows.index(row)
+            ),
+        )
+        row["remove"] = remove_button
+        self.additional_cursor_rows.append(row)
+        self.parameter_controls.extend((entry, remove_button))
+        self._layout_cursor_row(row)
+
+    def _layout_cursor_row(self, row: dict[str, Any]) -> None:
+        for index, item in enumerate(self.additional_cursor_rows, start=2):
+            item["label"].configure(text=f"Колонка {index}:")
+            item["frame"].pack_forget()
+        for item in self.additional_cursor_rows:
+            item["frame"].pack(fill="x", pady=2)
+            item["label"].pack(side="left", padx=(0, 6))
+            item["entry"].pack(side="left", fill="x", expand=True)
+            item["remove"].pack(side="left", padx=(6, 0))
+
+    def remove_cursor_component(self, index: int) -> None:
+        if self.running or not 0 <= index < len(self.additional_cursor_rows):
+            return
+        row = self.additional_cursor_rows.pop(index)
+        for key in ("entry", "remove"):
+            widget = row[key]
+            if widget in self.parameter_controls:
+                self.parameter_controls.remove(widget)
+        row["frame"].destroy()
+        self._layout_cursor_row(row)
+
+    def get_cursor_expressions(self) -> tuple[str, ...]:
+        first = self.cursor_var.get().strip()
+        if not self.composite_cursor_var.get():
+            return (first,) if first else ()
+        return (first,) + tuple(
+            row["var"].get().strip() for row in self.additional_cursor_rows
+        )
+
+    def update_range_visibility(self) -> None:
+        if self.range_enabled_var.get():
+            self.range_body.grid()
+        else:
+            self.range_body.grid_remove()
+
+    def update_range_placeholders(self) -> None:
+        enabled = self.range_type_var.get() == "Date"
+        self.start_entry.set_placeholder_enabled(enabled)
+        self.end_entry.set_placeholder_enabled(enabled)
 
     @staticmethod
     def hold_widgets(
@@ -909,16 +1160,11 @@ class Application:
             self.connection_body.pack(fill="x")
             self.connection_toggle.configure(text="▾ Подключение")
 
-    def update_cursor_placeholders(self) -> None:
-        enabled = self.cursor_type_var.get() == "Date"
-        self.start_entry.set_placeholder_enabled(enabled)
-        self.end_entry.set_placeholder_enabled(enabled)
-
     def update_strategy_description(self) -> None:
         descriptions = {
             "Авто": "Автоматический анализ SQL и выбор безопасной стратегии.",
-            "KEYSET": "Построчная выгрузка по уникальному сортируемому курсору без OFFSET.",
-            "BASE_KEY": "Одна запись на базовый ключ; COUNT(*) считает уникальные ключи без дублей JOIN.",
+            "KEYSET": "Построчная выгрузка по одной или нескольким сортируемым колонкам без OFFSET.",
+            "BASE_KEY": "Одна запись на уникальную комбинацию колонок; COUNT(*) не завышается дублями JOIN.",
             "CUSTOM_CHUNK": "Пользовательский SQL-шаблон с параметрами блока и служебным курсором.",
             "SNAPSHOT": "Любой SQL одним проходом; перед запуском выводится предупреждение.",
         }
@@ -1110,17 +1356,65 @@ class Application:
             return None
 
     def connection_identity(self, query: str) -> dict[str, Any]:
+        range_enabled = self.range_enabled_var.get()
         return {
             "sql": query,
             "host": self.host_var.get().strip(),
             "port": int(self.port_var.get()),
             "database": self.database_var.get().strip(),
             "mode": self.mode_var.get(),
-            "cursor": self.cursor_var.get().strip(),
-            "start_after": self.start_entry.get_value().strip(),
-            "end_key": self.end_entry.get_value().strip(),
-            "cursor_type": self.cursor_type_var.get(),
+            "cursor_expressions": list(self.get_cursor_expressions()),
+            "composite_cursor": self.composite_cursor_var.get(),
+            "range_enabled": range_enabled,
+            "range_expression": self.range_column_var.get().strip() if range_enabled else "",
+            "range_type": self.range_type_var.get() if range_enabled else "",
+            "start_after": self.start_entry.get_value().strip() if range_enabled else "",
+            "end_key": self.end_entry.get_value().strip() if range_enabled else "",
         }
+
+    @staticmethod
+    def identity_matches_saved(identity: dict[str, Any], state: dict[str, Any]) -> bool:
+        version = state.get("version")
+        saved_identity = state.get("identity", {})
+        if version == STATE_VERSION:
+            return saved_identity == identity
+        if version != 3:
+            return False
+
+        expressions = identity.get("cursor_expressions", [])
+        custom = ":last_key" in identity["sql"] and ":chunk_size" in identity["sql"]
+        if not custom and len(expressions) != 1:
+            return False
+        range_enabled = identity.get("range_enabled", False)
+        if (
+            range_enabled
+            and not custom
+            and identity.get("range_expression") != expressions[0]
+        ):
+            return False
+        if range_enabled and identity.get("range_type") != saved_identity.get("cursor_type"):
+            return False
+
+        legacy_identity = {
+            "sql": identity["sql"],
+            "host": identity["host"],
+            "port": identity["port"],
+            "database": identity["database"],
+            "mode": identity["mode"],
+            "cursor": (
+                saved_identity.get("cursor", "")
+                if custom
+                else expressions[0]
+            ),
+            "start_after": identity.get("start_after", "") if range_enabled else "",
+            "end_key": identity.get("end_key", "") if range_enabled else "",
+            "cursor_type": (
+                identity.get("range_type")
+                if range_enabled
+                else saved_identity.get("cursor_type", "String")
+            ),
+        }
+        return legacy_identity == saved_identity
 
     def prepare_progress(
         self, identity: dict[str, Any]
@@ -1140,10 +1434,7 @@ class Application:
                 return None
             return None, False
 
-        same_query = (
-            state.get("version") == STATE_VERSION
-            and state.get("identity") == identity
-        )
+        same_query = self.identity_matches_saved(identity, state)
         output_file = Path(str(state.get("output_file", "")))
         output_exists = output_file.is_file()
 
@@ -1168,7 +1459,7 @@ class Application:
         return None, False
 
     def start(self) -> None:
-        if self.running:
+        if self.running or self.closing:
             return
         if psycopg is None:
             messagebox.showerror(
@@ -1199,30 +1490,66 @@ class Application:
         if settings is None:
             return
         chunk_size, delay, max_retries = settings
-        cursor_expression = self.cursor_var.get().strip()
-        cursor_type = self.cursor_type_var.get()
-        try:
-            start_after, start_comparable = parse_cursor_value(
-                self.start_entry.get_value(), cursor_type, "Начальное значение курсора"
-            )
-            end_key, end_comparable = parse_cursor_value(
-                self.end_entry.get_value(), cursor_type, "Конечное значение курсора"
-            )
-            if (
-                start_comparable is not None
-                and end_comparable is not None
-                and start_comparable > end_comparable
-            ):
-                raise ValueError(
-                    "Начальное значение курсора не может быть больше конечного."
-                )
-        except ValueError as error:
-            messagebox.showwarning("Проверка диапазона курсора", str(error), parent=self.root)
-            return
+        cursor_expressions = self.get_cursor_expressions()
         selected_mode = self.mode_var.get()
+        query_is_custom = ":last_key" in query and ":chunk_size" in query
+        range_enabled = self.range_enabled_var.get()
+        range_expression = self.range_column_var.get().strip()
+        range_type = self.range_type_var.get()
+        start_after = ""
+        end_key = ""
+
+        if (
+            self.composite_cursor_var.get()
+            and not query_is_custom
+            and selected_mode != "SNAPSHOT"
+            and (
+                len(cursor_expressions) < 2
+                or any(not value for value in cursor_expressions)
+            )
+        ):
+            messagebox.showwarning(
+                "Составной SQL-курсор",
+                "Заполните все отображаемые колонки курсора. "
+                "Кнопка «+» добавляет колонку, кнопка «−» удаляет её.",
+                parent=self.root,
+            )
+            return
+
+        if range_enabled:
+            if not range_expression and selected_mode != "CUSTOM_CHUNK" and not query_is_custom:
+                messagebox.showwarning(
+                    "Диапазон значений",
+                    "Укажите колонку таблицы для диапазона.",
+                    parent=self.root,
+                )
+                return
+            if not self.start_entry.get_value().strip() and not self.end_entry.get_value().strip():
+                messagebox.showwarning(
+                    "Диапазон значений",
+                    "Укажите начальное и/или конечное значение либо снимите флажок диапазона.",
+                    parent=self.root,
+                )
+                return
+            try:
+                start_after, start_comparable = parse_cursor_value(
+                    self.start_entry.get_value(), range_type, "Начальное значение"
+                )
+                end_key, end_comparable = parse_cursor_value(
+                    self.end_entry.get_value(), range_type, "Конечное значение"
+                )
+                if (
+                    start_comparable is not None
+                    and end_comparable is not None
+                    and start_comparable > end_comparable
+                ):
+                    raise ValueError("Начальное значение не может быть больше конечного.")
+            except ValueError as error:
+                messagebox.showwarning("Проверка диапазона значений", str(error), parent=self.root)
+                return
 
         if selected_mode == "Авто":
-            choice = choose_strategy(query, cursor_expression, chunk_size)
+            choice = choose_strategy(query, cursor_expressions, chunk_size)
             strategy = choice.strategy
             strategy_reason = choice.reason
         else:
@@ -1235,6 +1562,13 @@ class Application:
             strategy_reason = f"Пользователь вручную выбрал стратегию {selected_mode}."
 
         requested_mode = strategy
+        range_spec = RangeSpec(
+            expression=range_expression,
+            start_value=start_after,
+            end_value=end_key,
+            value_type=range_type,
+            enabled=range_enabled,
+        )
         if strategy == "custom":
             if ":last_key" not in query or ":chunk_size" not in query:
                 messagebox.showwarning(
@@ -1244,38 +1578,37 @@ class Application:
                     parent=self.root,
                 )
                 return
+            if self.composite_cursor_var.get():
+                messagebox.showwarning(
+                    "CUSTOM_CHUNK",
+                    "Динамический составной курсор применяется в AUTO, KEYSET и BASE_KEY. "
+                    "В CUSTOM_CHUNK логику курсора задаёт автор SQL-шаблона; "
+                    "снимите флажок составного курсора.",
+                    parent=self.root,
+                )
+                return
         elif strategy != "snapshot":
             try:
-                build_chunk_query(
+                build_keyset_query(
                     query,
                     requested_mode,
-                    cursor_expression,
-                    start_after,
+                    cursor_expressions,
+                    None,
                     chunk_size,
-                    end_value=end_key,
-                    start_inclusive=True,
-                    cursor_type=cursor_type,
+                    range_spec,
                 )
             except QueryBuildError as error:
                 messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
                 return
         else:
             try:
-                build_snapshot_query(
-                    query,
-                    cursor_expression,
-                    start_after,
-                    end_key,
-                    cursor_type=cursor_type,
-                )
+                build_snapshot_query_with_range(query, range_spec)
             except QueryBuildError as error:
                 messagebox.showwarning(
-                    "Диапазон курсора в SNAPSHOT", str(error), parent=self.root
+                    "Диапазон значений в SNAPSHOT", str(error), parent=self.root
                 )
                 return
-            warning = build_snapshot_warning(
-                query, strategy_reason, bool(start_after or end_key)
-            )
+            warning = build_snapshot_warning(query, strategy_reason, range_enabled)
             if not messagebox.askokcancel(
                 "Внимание! Запрос будет выполнен одним проходом.",
                 warning,
@@ -1298,8 +1631,10 @@ class Application:
             "requested_mode": requested_mode,
             "strategy": strategy,
             "strategy_reason": strategy_reason,
-            "cursor_expression": cursor_expression,
-            "cursor_type": cursor_type,
+            "cursor_expressions": cursor_expressions,
+            "range_enabled": range_enabled,
+            "range_expression": range_expression,
+            "range_type": range_type,
             "start_after": start_after,
             "end_key": end_key,
         }
@@ -1385,6 +1720,13 @@ class Application:
             return self.connection
 
     def set_connection(self, connection: Any) -> None:
+        if getattr(self, "closing", False):
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            return
         with self.connection_lock:
             self.connection = connection
         self.emit("connection_state", self.connection_is_usable(connection))
@@ -1412,12 +1754,16 @@ class Application:
         )
 
     def retain_connection(self, connection: Any) -> None:
-        if self.connection_is_usable(connection):
+        if getattr(self, "closing", False):
+            self.close_connection(connection)
+        elif self.connection_is_usable(connection):
             self.set_connection(connection)
         else:
             self.close_connection(connection)
 
     def connect(self, config: dict[str, Any]) -> Any:
+        if getattr(self, "closing", False):
+            raise RuntimeError("Подключение отменено: приложение закрывается.")
         connection = None
         try:
             connection = psycopg.connect(
@@ -1432,6 +1778,8 @@ class Application:
                 autocommit=True,
             )
             connection.execute("SET default_transaction_read_only = ON")
+            if getattr(self, "closing", False):
+                raise RuntimeError("Подключение отменено: приложение закрывается.")
         except Exception:
             if connection is not None:
                 try:
@@ -1440,10 +1788,12 @@ class Application:
                     pass
             raise
         self.set_connection(connection)
+        if getattr(self, "closing", False):
+            raise RuntimeError("Подключение отменено: приложение закрывается.")
         return connection
 
     def toggle_database_connection(self) -> None:
-        if self.running or self.connecting:
+        if self.running or self.connecting or self.closing:
             return
         existing = self.get_connection()
         if self.connection_is_usable(existing):
@@ -1460,11 +1810,12 @@ class Application:
         self.connecting = True
         self.status_var.set("Подключение к PostgreSQL…")
         self.refresh_action_states()
-        threading.Thread(
+        self.connection_thread = threading.Thread(
             target=self.connect_in_background,
             args=(config,),
             daemon=True,
-        ).start()
+        )
+        self.connection_thread.start()
 
     def connect_in_background(self, config: dict[str, Any]) -> None:
         try:
@@ -1519,17 +1870,13 @@ class Application:
             delay = config["delay"]
             max_retries = config["max_retries"]
             requested_mode = config["requested_mode"]
-            cursor_expression = config["cursor_expression"]
-            initial_start = config["start_after"] or None
+            expressions = config_cursor_expressions(config)
+            range_spec = config_range_spec(config)
+            cursor_count = len(expressions)
 
             if resume and saved_state is not None:
-                if saved_state.get("version") != STATE_VERSION:
-                    raise QueryBuildError(
-                        "Сохранённый прогресс относится к старой OFFSET-версии. "
-                        "Запустите запрос заново без восстановления."
-                    )
                 output_file = Path(saved_state["output_file"])
-                last_cursor = saved_state.get("last_cursor")
+                last_cursor = restore_saved_cursor(saved_state)
                 rows_written = int(saved_state.get("rows_written", 0))
                 total_count = int(saved_state.get("total_count", 0))
                 keys_processed = int(saved_state.get("keys_processed", 0))
@@ -1562,19 +1909,13 @@ class Application:
             writer = None
 
             while not self.stop_event.is_set():
-                is_initial_block = last_cursor is None
-                boundary = (
-                    (initial_start or "") if is_initial_block else str(last_cursor)
-                )
-                chunk = build_chunk_query(
+                chunk = build_keyset_query(
                     query,
                     requested_mode,
-                    cursor_expression,
-                    boundary,
+                    expressions,
+                    last_cursor,
                     chunk_size,
-                    end_value=config.get("end_key", ""),
-                    start_inclusive=is_initial_block and bool(boundary),
-                    cursor_type=config.get("cursor_type", "String"),
+                    range_spec,
                 )
                 if actual_mode is None:
                     actual_mode = chunk.mode
@@ -1596,9 +1937,9 @@ class Application:
                     resources_initialized = True
 
                 cursor_label = (
-                    (initial_start or "начало")
+                    "начало"
                     if last_cursor is None
-                    else str(last_cursor)
+                    else ", ".join(format_cell(value) for value in last_cursor)
                 )
                 self.emit(
                     "status",
@@ -1640,9 +1981,13 @@ class Application:
                 if actual_mode == "base_key":
                     received_keys = len(rows)
                     if received_keys:
-                        if rows[-1][0] is None:
+                        if any(
+                            value is None
+                            for row in rows
+                            for value in row[:cursor_count]
+                        ):
                             raise QueryBuildError("Базовый курсор вернул NULL.")
-                        last_cursor = str(rows[-1][0])
+                        last_cursor = tuple(rows[-1][:cursor_count])
                     finished = received_keys < chunk_size
 
                     if source_is_count:
@@ -1671,10 +2016,16 @@ class Application:
                 elif actual_mode == "count":
                     received_keys = len(rows)
                     if received_keys:
-                        block_count = sum(int(row[1]) for row in rows)
+                        if any(
+                            value is None
+                            for row in rows
+                            for value in row[:cursor_count]
+                        ):
+                            raise QueryBuildError("Базовый курсор вернул NULL.")
+                        block_count = sum(int(row[cursor_count]) for row in rows)
                         total_count += block_count
                         keys_processed += received_keys
-                        last_cursor = str(rows[-1][0])
+                        last_cursor = tuple(rows[-1][:cursor_count])
                         self.emit(
                             "log",
                             f"COUNT: ключей={received_keys}, строк в блоке={block_count}; "
@@ -1683,33 +2034,37 @@ class Application:
                     finished = received_keys < chunk_size
                     write_count_result(output_file, total_count)
                 else:
-                    # A lookahead row proves that the next cursor differs from the
-                    # last cursor being checkpointed. Otherwise duplicates may remain.
                     has_more = len(rows) > chunk_size
                     chunk_rows = rows[:chunk_size]
                     finished = not has_more
 
                     if chunk_rows:
-                        new_cursor = chunk_rows[-1][-1]
-                        if new_cursor is None:
-                            raise QueryBuildError("Курсор вернул NULL; выберите NOT NULL курсор.")
-                        if has_more and rows[chunk_size][-1] == new_cursor:
+                        if any(
+                            value is None
+                            for row in chunk_rows
+                            for value in row[-cursor_count:]
+                        ):
                             raise QueryBuildError(
-                                f"Курсор {cursor_expression} не уникален на границе блока "
-                                f"(значение {new_cursor}). Увеличьте CHUNK_SIZE или "
-                                "выберите уникальный курсор. Прогресс не изменён."
+                                "Курсор вернул NULL; выберите NOT NULL колонки курсора."
                             )
-                        last_cursor = str(new_cursor)
+                        new_cursor = tuple(chunk_rows[-1][-cursor_count:])
+                        if has_more and tuple(rows[chunk_size][-cursor_count:]) == new_cursor:
+                            raise QueryBuildError(
+                                f"Курсор {', '.join(expressions)} не уникален на границе блока "
+                                f"(значения {new_cursor}). Увеличьте CHUNK_SIZE или "
+                                "выберите уникальную комбинацию колонок. Прогресс не изменён."
+                            )
+                        last_cursor = new_cursor
 
                     if not header_written:
-                        columns = [column.name for column in (description or [])[:-1]]
+                        columns = [column.name for column in (description or [])[:-cursor_count]]
                         assert writer is not None
                         writer.writerow(columns)
                         header_written = True
 
                     assert writer is not None
                     for row in chunk_rows:
-                        writer.writerow([format_cell(value) for value in row[:-1]])
+                        writer.writerow([format_cell(value) for value in row[:-cursor_count]])
 
                     assert output is not None
                     output.flush()
@@ -1729,7 +2084,7 @@ class Application:
                     "mode": actual_mode,
                     "source_is_count": source_is_count,
                     "output_file": str(output_file),
-                    "last_cursor": last_cursor,
+                    "last_cursor": encode_cursor_values(last_cursor),
                     "rows_written": rows_written,
                     "total_count": total_count,
                     "keys_processed": keys_processed,
@@ -1789,13 +2144,11 @@ class Application:
             chunk_size = config["chunk_size"]
             delay = config["delay"]
             max_retries = config["max_retries"]
-            cursor_type = config.get("cursor_type", "String")
+            range_spec = config_range_spec(config)
 
             if resume and saved_state is not None:
-                if saved_state.get("version") != STATE_VERSION:
-                    raise QueryBuildError("Прогресс относится к другой версии утилиты.")
                 output_file = Path(saved_state["output_file"])
-                last_cursor = saved_state.get("last_cursor")
+                last_cursor = restore_saved_cursor(saved_state)
                 total_count = int(saved_state.get("total_count", 0))
                 rows_written = int(saved_state.get("rows_written", 0))
                 chunk_offset = int(saved_state.get("chunk_offset", 0))
@@ -1821,10 +2174,18 @@ class Application:
             writer = None
             while not self.stop_event.is_set():
                 parameters = {
-                    "last_key": cursor_parameter(last_cursor, cursor_type),
-                    "start_key": cursor_parameter(config.get("start_after"), cursor_type),
+                    "last_key": last_cursor[0] if last_cursor is not None else None,
+                    "start_key": (
+                        cursor_parameter(range_spec.start_value, range_spec.value_type)
+                        if range_spec.enabled
+                        else None
+                    ),
                     "chunk_size": chunk_size,
-                    "end_key": cursor_parameter(config.get("end_key"), cursor_type),
+                    "end_key": (
+                        cursor_parameter(range_spec.end_value, range_spec.value_type)
+                        if range_spec.enabled
+                        else None
+                    ),
                     "chunk_offset": chunk_offset,
                 }
                 self.emit(
@@ -1876,7 +2237,7 @@ class Application:
                 new_cursor = rows[-1][key_index]
                 if new_cursor is None:
                     raise QueryBuildError("CUSTOM_CHUNK: __chunk_key не должен быть NULL.")
-                if last_cursor is not None and str(new_cursor) == str(last_cursor):
+                if last_cursor is not None and new_cursor == last_cursor[0]:
                     raise QueryBuildError(
                         "CUSTOM_CHUNK: новый __chunk_key совпадает с предыдущим; "
                         "это привело бы к бесконечному циклу."
@@ -1907,7 +2268,7 @@ class Application:
                     os.fsync(output.fileno())
                     rows_written += len(rows)
 
-                last_cursor = str(new_cursor)
+                last_cursor = (new_cursor,)
                 chunk_offset += len(rows)
                 finished = bool(finished_index is not None and rows[-1][finished_index])
                 blocks_completed += 1
@@ -1916,7 +2277,7 @@ class Application:
                     "identity": identity,
                     "mode": "custom",
                     "output_file": str(output_file),
-                    "last_cursor": last_cursor,
+                    "last_cursor": encode_cursor_values(last_cursor),
                     "rows_written": rows_written,
                     "total_count": total_count,
                     "chunk_offset": chunk_offset,
@@ -1962,12 +2323,9 @@ class Application:
         stopped = False
         try:
             query = config["identity"]["sql"]
-            bounded_query = build_snapshot_query(
+            bounded_query = build_snapshot_query_with_range(
                 query,
-                config.get("cursor_expression", ""),
-                config.get("start_after", ""),
-                config.get("end_key", ""),
-                cursor_type=config.get("cursor_type", "String"),
+                config_range_spec(config),
             )
             query = bounded_query.sql
             query_parameters = bounded_query.parameters
@@ -2041,25 +2399,37 @@ class Application:
             self.retain_connection(connection)
 
     def on_close(self) -> None:
-        if self.running:
-            if not messagebox.askyesno(
-                "Выход",
-                "Остановить выполнение и закрыть утилиту?\n"
-                "Сохранённый прогресс можно будет продолжить.",
-                parent=self.root,
+        if self.running and not messagebox.askyesno(
+            "Выход",
+            "Остановить выполнение и закрыть утилиту?\n"
+            "Сохранённый прогресс можно будет продолжить.",
+            parent=self.root,
+        ):
+            return
+
+        self.closing = True
+        self.stop_event.set()
+        connection = self.get_connection()
+        if self.running and connection is not None:
+            try:
+                connection.cancel()
+            except Exception:
+                pass
+        self.close_connection(connection)
+
+        current_thread = threading.current_thread()
+        for thread in (self.worker, self.connection_thread):
+            if (
+                thread is not None
+                and thread is not current_thread
+                and thread.is_alive()
             ):
-                return
-            self.stop_event.set()
-            with self.connection_lock:
-                connection = self.connection
-            if connection is not None:
-                try:
-                    connection.cancel()
-                except Exception:
-                    pass
+                thread.join(timeout=3)
+
+        # A worker may have returned a connection while the window was closing.
+        self.close_connection(self.get_connection())
         if self.poll_job:
             self.root.after_cancel(self.poll_job)
-        self.close_connection(self.get_connection())
         self.root.destroy()
 
 

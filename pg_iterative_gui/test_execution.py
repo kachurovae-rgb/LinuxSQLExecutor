@@ -8,17 +8,21 @@ import queue
 import tempfile
 import threading
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import UUID
 
 import pg_iterative_gui as gui
 from query_engine import (
     QueryBuildError,
+    RangeSpec,
     build_chunk_query,
+    build_keyset_query,
     build_snapshot_query,
+    build_snapshot_query_with_range,
     choose_strategy,
 )
 from sql_editor import sanitize_sql_text
@@ -61,6 +65,21 @@ class FakeCursor:
             self.rows = [(value,) for value in self.connection.source]
             self.description = [SimpleNamespace(name="id")]
             self.stream_finished = False
+            return
+        if self.connection.mode == "composite":
+            limit = parameters[-1]
+            last = tuple(parameters[:-1]) if len(parameters) > 1 else None
+            values = [
+                value
+                for value in self.connection.source
+                if last is None or value > last
+            ][:limit]
+            self.rows = [(f"{value[0]}:{value[1]}", *value) for value in values]
+            self.description = [
+                SimpleNamespace(name="value"),
+                SimpleNamespace(name="__pg_cursor_1"),
+                SimpleNamespace(name="__pg_cursor_2"),
+            ]
             return
 
         limit = parameters[-1]
@@ -113,12 +132,22 @@ class FakeConnection:
         self.failed = False
         self.source = source if source is not None else list(range(5))
         self.mode = mode
+        self.closed = False
+        self.cancel_calls = 0
+        self.close_calls = 0
 
     def cursor(self) -> FakeCursor:
         return FakeCursor(self)
 
-    def close(self) -> None:
+    def execute(self, *_args: object) -> None:
         return None
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
 
 
 class QueryBuilderTests(unittest.TestCase):
@@ -207,6 +236,72 @@ class QueryBuilderTests(unittest.TestCase):
         self.assertIn("WHERE id > %s AND id <= %s", chunk.sql)
         self.assertNotIn("BETWEEN", chunk.sql)
         self.assertEqual(chunk.parameters, ("100", "200", 6))
+
+    def test_composite_keyset_uses_row_comparison_native_values_and_range(self) -> None:
+        last_tranid = Decimal("10")
+        last_regtime = datetime(2026, 12, 24, 15, 30, 0)
+        chunk = build_keyset_query(
+            "SELECT d.value FROM doer d WHERE d.active",
+            "keyset",
+            ("d.tranid", "d.regtime"),
+            (last_tranid, last_regtime),
+            5,
+            RangeSpec(
+                expression="d.partyid",
+                start_value="55",
+                value_type="String",
+            ),
+        )
+        normalized_sql = " ".join(chunk.sql.split())
+        self.assertIn(
+            "d.tranid AS __pg_cursor_1, d.regtime AS __pg_cursor_2",
+            chunk.sql,
+        )
+        self.assertIn(
+            "AND (d.tranid, d.regtime) > (%s, %s) AND d.partyid >= %s",
+            normalized_sql,
+        )
+        self.assertIn("ORDER BY d.tranid, d.regtime LIMIT %s", normalized_sql)
+        self.assertEqual(chunk.parameters, (last_tranid, last_regtime, "55", 6))
+        self.assertEqual(chunk.cursor_count, 2)
+
+    def test_triple_base_key_groups_and_orders_all_cursor_columns(self) -> None:
+        chunk = build_keyset_query(
+            "SELECT count(*) FROM a x JOIN b y ON y.a_id=x.id",
+            "base_key",
+            ("x.key1", "y.key2", "x.id"),
+            None,
+            100,
+        )
+        self.assertEqual(chunk.mode, "base_key")
+        self.assertEqual(chunk.cursor_count, 3)
+        self.assertIn("__pg_cursor_3", chunk.sql)
+        self.assertIn("GROUP BY x.key1, y.key2, x.id", chunk.sql)
+        self.assertIn("ORDER BY x.key1, y.key2, x.id", chunk.sql)
+
+    def test_independent_range_supports_inclusive_dates_without_cursor_bound(self) -> None:
+        bounded = build_snapshot_query_with_range(
+            "SELECT * FROM doer d WHERE d.active ORDER BY d.id",
+            RangeSpec(
+                expression="d.regtime",
+                start_value="2026-12-24 10:00:00",
+                end_value="2026-12-24 11:00:00",
+                value_type="Date",
+            ),
+        )
+        self.assertIn("WHERE d.active\nAND d.regtime BETWEEN %s AND %s", bounded.sql)
+        self.assertEqual(
+            bounded.parameters,
+            (datetime(2026, 12, 24, 10), datetime(2026, 12, 24, 11)),
+        )
+
+    def test_auto_chooses_base_key_for_composite_count(self) -> None:
+        choice = choose_strategy(
+            "SELECT count(*) FROM doer d",
+            ("d.tranid", "d.regtime"),
+            100,
+        )
+        self.assertEqual(choice.strategy, "base_key")
 
     def test_auto_chooses_base_key_for_count(self) -> None:
         choice = choose_strategy("SELECT count(*) FROM tran t", "t.id", 100)
@@ -316,7 +411,7 @@ class QueryBuilderTests(unittest.TestCase):
             True,
         )
         self.assertNotIn("CHUNK_SIZE", warning)
-        range_position = warning.index("Заданный диапазон курсора")
+        range_position = warning.index("Заданный диапазон значений")
         block_position = warning.index("Количество записей на блок")
         continue_position = warning.index("Продолжить?")
         self.assertLess(range_position, block_position)
@@ -364,8 +459,61 @@ class EditorAndCursorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui.parse_cursor_value("24.12.2026", "Date", "Тест")
 
+    def test_native_cursor_values_survive_checkpoint_serialization(self) -> None:
+        values = (
+            True,
+            123,
+            Decimal("12345678901234567890.123"),
+            1.25,
+            datetime(2026, 12, 24, 15, 30, 0),
+            date(2026, 12, 24),
+            UUID("12345678-1234-5678-1234-567812345678"),
+            b"\x00\xff",
+            "text",
+        )
+        encoded = gui.encode_cursor_values(values)
+        self.assertIsNotNone(encoded)
+        json.dumps(encoded, ensure_ascii=False)
+        restored = gui.decode_cursor_values(encoded)
+        self.assertEqual(restored, values)
+        for original, actual in zip(values, restored):
+            self.assertIs(type(actual), type(original))
+
 
 class ConnectionTests(unittest.TestCase):
+    def test_version_3_identity_matches_equivalent_single_cursor_range(self) -> None:
+        identity = {
+            "sql": "SELECT id FROM test",
+            "host": "localhost",
+            "port": 5432,
+            "database": "test",
+            "mode": "Авто",
+            "cursor_expressions": ["id"],
+            "composite_cursor": False,
+            "range_enabled": True,
+            "range_expression": "id",
+            "range_type": "Number",
+            "start_after": "10",
+            "end_key": "20",
+        }
+        state = {
+            "version": 3,
+            "identity": {
+                "sql": "SELECT id FROM test",
+                "host": "localhost",
+                "port": 5432,
+                "database": "test",
+                "mode": "Авто",
+                "cursor": "id",
+                "start_after": "10",
+                "end_key": "20",
+                "cursor_type": "Number",
+            },
+        }
+        self.assertTrue(gui.Application.identity_matches_saved(identity, state))
+        identity["range_expression"] = "other_id"
+        self.assertFalse(gui.Application.identity_matches_saved(identity, state))
+
     def test_background_connection_emits_ready_without_password(self) -> None:
         app = gui.Application.__new__(gui.Application)
         app.events = queue.Queue()
@@ -388,6 +536,71 @@ class ConnectionTests(unittest.TestCase):
         ready = next(payload for name, payload in events if name == "connection_ready")
         self.assertEqual(ready, "reader@db.example.com:5432/reports")
         self.assertNotIn("secret", str(events))
+
+    def test_close_running_query_cancels_and_closes_database_session(self) -> None:
+        class FakeRoot:
+            def __init__(self) -> None:
+                self.cancelled_job = None
+                self.destroyed = False
+
+            def after_cancel(self, job: str) -> None:
+                self.cancelled_job = job
+
+            def destroy(self) -> None:
+                self.destroyed = True
+
+        app = gui.Application.__new__(gui.Application)
+        app.root = FakeRoot()
+        app.running = True
+        app.connecting = False
+        app.closing = False
+        app.stop_event = threading.Event()
+        app.connection_lock = threading.Lock()
+        connection = FakeConnection()
+        app.connection = connection
+        app.events = queue.Queue()
+        app.worker = None
+        app.connection_thread = None
+        app.poll_job = "poll"
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            app.on_close()
+        self.assertTrue(app.closing)
+        self.assertTrue(app.stop_event.is_set())
+        self.assertEqual(connection.cancel_calls, 1)
+        self.assertEqual(connection.close_calls, 1)
+        self.assertIsNone(app.get_connection())
+        self.assertEqual(app.root.cancelled_job, "poll")
+        self.assertTrue(app.root.destroyed)
+
+    def test_connection_completed_during_shutdown_is_closed_immediately(self) -> None:
+        app = gui.Application.__new__(gui.Application)
+        app.events = queue.Queue()
+        app.connection_lock = threading.Lock()
+        app.connection = None
+        app.closing = False
+        connection = FakeConnection()
+
+        def late_connect(**_kwargs: object) -> FakeConnection:
+            app.closing = True
+            return connection
+
+        config = {
+            "host": "localhost",
+            "port": 5432,
+            "database": "test",
+            "sslmode": "prefer",
+            "user": "test",
+            "password": "secret",
+        }
+        with patch.object(
+            gui,
+            "psycopg",
+            SimpleNamespace(connect=late_connect),
+        ):
+            with self.assertRaises(RuntimeError):
+                app.connect(config)
+        self.assertEqual(connection.close_calls, 1)
+        self.assertIsNone(app.get_connection())
 
     def test_widget_hold_restores_original_readonly_state(self) -> None:
         class FakeWidget:
@@ -428,6 +641,35 @@ class GuiTests(unittest.TestCase):
     def test_sql_and_cursor_fields_are_empty_on_startup(self) -> None:
         self.assertEqual(self.app.sql_text.get("1.0", "end-1c"), "")
         self.assertEqual(self.app.cursor_var.get(), "")
+        self.assertFalse(self.app.composite_cursor_var.get())
+        self.assertFalse(self.app.range_enabled_var.get())
+        self.assertEqual(self.app.range_column_var.get(), "")
+        self.assertEqual(self.app.start_after_var.get(), "")
+        self.assertEqual(self.app.end_value_var.get(), "")
+
+    def test_composite_cursor_adds_and_removes_blank_columns(self) -> None:
+        app = self.app
+        self.assertEqual(app.additional_cursor_frame.winfo_manager(), "")
+        app.composite_cursor_var.set(True)
+        self.assertEqual(len(app.additional_cursor_rows), 1)
+        self.assertEqual(app.additional_cursor_rows[0]["var"].get(), "")
+        self.assertNotEqual(app.additional_cursor_frame.winfo_manager(), "")
+        app.add_cursor_component()
+        self.assertEqual(len(app.additional_cursor_rows), 2)
+        self.assertEqual(app.additional_cursor_rows[1]["var"].get(), "")
+        app.remove_cursor_component(1)
+        self.assertEqual(len(app.additional_cursor_rows), 1)
+        app.composite_cursor_var.set(False)
+        self.assertEqual(app.additional_cursor_frame.winfo_manager(), "")
+        self.assertEqual(app.get_cursor_expressions(), ())
+
+    def test_range_fields_are_hidden_until_enabled(self) -> None:
+        app = self.app
+        self.assertEqual(app.range_body.winfo_manager(), "")
+        app.range_enabled_var.set(True)
+        self.assertNotEqual(app.range_body.winfo_manager(), "")
+        app.range_enabled_var.set(False)
+        self.assertEqual(app.range_body.winfo_manager(), "")
 
     def test_connection_indicator_collapse_and_parameter_hold(self) -> None:
         app = self.app
@@ -453,9 +695,10 @@ class GuiTests(unittest.TestCase):
         app.set_connection_section_collapsed(False)
         self.assertEqual(app.connection_body.winfo_manager(), "pack")
 
-    def test_date_placeholder_is_not_a_cursor_value(self) -> None:
+    def test_date_placeholder_is_not_a_range_value(self) -> None:
         app = self.app
-        app.cursor_type_var.set("Date")
+        app.range_enabled_var.set(True)
+        app.range_type_var.set("Date")
         for entry in (app.start_entry, app.end_entry):
             self.assertTrue(entry.placeholder_visible)
             self.assertEqual(entry.get(), "dd.mm.yyyy hh24:mi:ss")
@@ -479,7 +722,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(app.end_entry._on_key(backspace), "break")
         self.assertEqual(app.end_entry.get_value(), "01.01.202_ __:__:__")
 
-        app.cursor_type_var.set("Number")
+        app.range_type_var.set("Number")
         for entry in (app.start_entry, app.end_entry):
             self.assertFalse(entry.placeholder_visible)
             self.assertIsNone(entry._paste_clipboard())
@@ -618,6 +861,85 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(
             "Выполнение завершено. Выполнено блоков: 3. Отобрано записей: 5",
             logs,
+        )
+
+    def composite_config(self) -> dict:
+        config = self.config()
+        config.pop("cursor_expression", None)
+        config["cursor_expressions"] = ("key1", "key2")
+        config["range_enabled"] = False
+        config["range_expression"] = ""
+        config["range_type"] = "String"
+        return config
+
+    def test_composite_cursor_processes_all_rows_and_hides_service_columns(self) -> None:
+        first = datetime(2026, 12, 24, 10)
+        second = datetime(2026, 12, 24, 11)
+        connection = FakeConnection(
+            source=[(1, first), (1, second), (2, first), (2, second), (3, first)],
+            mode="composite",
+        )
+        app = self.make_app(connection)
+        config = self.composite_config()
+        config["chunk_size"] = 2
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        events = []
+        while not app.events.empty():
+            events.append(app.events.get())
+        self.assertIn("done", [name for name, _payload in events])
+        files = list(self.directory.glob("query_result_*.txt"))
+        lines = files[0].read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertEqual(lines[0], "value")
+        self.assertNotIn("__pg_cursor", files[0].read_text(encoding="utf-8"))
+        self.assertEqual(connection.last_parameters[:2], (2, second))
+        self.assertIs(type(connection.last_parameters[0]), int)
+        self.assertIs(type(connection.last_parameters[1]), datetime)
+
+    def test_composite_cursor_rejects_duplicate_pair_at_boundary(self) -> None:
+        moment = datetime(2026, 12, 24, 10)
+        connection = FakeConnection(
+            source=[(1, moment), (1, moment), (2, moment)],
+            mode="composite",
+        )
+        app = self.make_app(connection)
+        config = self.composite_config()
+        config["chunk_size"] = 1
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        events = []
+        while not app.events.empty():
+            events.append(app.events.get())
+        error = next(payload for name, payload in events if name == "error")
+        self.assertIn("не уникален на границе блока", error[0])
+        self.assertFalse(self.progress.exists())
+
+    def test_version_3_checkpoint_resumes_with_native_cursor(self) -> None:
+        output = self.directory / "query_result_legacy.txt"
+        output.write_text("id\n0\n1\n", encoding="utf-8")
+        state = {
+            "version": 3,
+            "identity": self.config()["identity"] | {"cursor_type": "Number"},
+            "mode": "select",
+            "source_is_count": False,
+            "output_file": str(output),
+            "last_cursor": "1",
+            "rows_written": 2,
+            "total_count": 0,
+            "keys_processed": 0,
+            "header_written": True,
+            "blocks_completed": 1,
+        }
+        events, files = self.run_query(FakeConnection(), state, resume=True)
+        self.assertIn("done", [name for name, _payload in events])
+        self.assertEqual(
+            output.read_text(encoding="utf-8").splitlines(),
+            ["id", "0", "1", "2", "3", "4"],
         )
 
     def test_recovery_conflict_retries_same_cursor(self) -> None:
@@ -766,6 +1088,49 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(
             connection.last_parameters,
             (datetime(2026, 12, 24, 10, 0, 0), datetime(2026, 12, 24, 10, 0, 5)),
+        )
+
+    def test_snapshot_uses_independent_range_without_any_cursor(self) -> None:
+        connection = FakeConnection(source=[1, 2, 3], mode="snapshot")
+        app = self.make_app(connection)
+        config = self.config("snapshot")
+        config.pop("cursor_expression", None)
+        config["cursor_expressions"] = ()
+        config["range_enabled"] = True
+        config["range_expression"] = "d.regtime"
+        config["range_type"] = "Date"
+        config["start_after"] = "2026-12-24 10:00:00"
+        config["end_key"] = ""
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        self.assertIn("d.regtime >= %s", connection.last_query)
+        self.assertEqual(
+            connection.last_parameters,
+            (datetime(2026, 12, 24, 10, 0, 0),),
+        )
+
+    def test_custom_receives_independently_typed_range_values(self) -> None:
+        connection = FakeConnection(source=[0, 1], mode="custom")
+        app = self.make_app(connection)
+        config = self.config("custom")
+        config["range_enabled"] = True
+        config["range_expression"] = "d.regtime"
+        config["range_type"] = "Date"
+        config["start_after"] = "2026-12-24 10:00:00"
+        config["end_key"] = "2026-12-24 11:00:00"
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        self.assertEqual(
+            connection.last_parameters["start_key"],
+            datetime(2026, 12, 24, 10),
+        )
+        self.assertEqual(
+            connection.last_parameters["end_key"],
+            datetime(2026, 12, 24, 11),
         )
 
     def test_nonunique_cursor_boundary_is_rejected_without_progress(self) -> None:

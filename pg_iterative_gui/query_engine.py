@@ -21,11 +21,23 @@ class Word:
 
 
 @dataclass(frozen=True)
+class RangeSpec:
+    """Inclusive bounds for an arbitrary SQL expression."""
+
+    expression: str
+    start_value: str = ""
+    end_value: str = ""
+    value_type: str = "String"
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
 class ChunkQuery:
     sql: str
     parameters: tuple[Any, ...]
     mode: str
     source_is_count: bool
+    cursor_count: int = 1
 
 
 def _skip_quoted(sql: str, start: int, quote: str) -> int:
@@ -127,7 +139,7 @@ def _validate_cursor(cursor: str) -> str:
 
 
 def cursor_parameter(value: Any, cursor_type: str) -> Any:
-    """Return a native psycopg parameter instead of forcing every value to text."""
+    """Return a native psycopg parameter for a manually entered range value."""
     if value is None:
         return None
     text = str(value).strip()
@@ -186,20 +198,59 @@ def _validate_simple_clauses(words: list[Word], select_list: str) -> int | None:
     return order_positions[0] if order_positions else None
 
 
-def build_chunk_query(
+def _range_clause(range_spec: RangeSpec | None) -> tuple[str, tuple[Any, ...]]:
+    if range_spec is None or not range_spec.enabled:
+        return "", ()
+
+    expression = _validate_cursor(range_spec.expression)
+    start = range_spec.start_value.strip()
+    end = range_spec.end_value.strip()
+    if not start and not end:
+        raise QueryBuildError(
+            "Для диапазона укажите начальное и/или конечное значение "
+            "либо снимите флажок «Диапазон значений»."
+        )
+
+    if start and end:
+        return (
+            f"{expression} BETWEEN %s AND %s",
+            (
+                cursor_parameter(start, range_spec.value_type),
+                cursor_parameter(end, range_spec.value_type),
+            ),
+        )
+    if start:
+        return f"{expression} >= %s", (cursor_parameter(start, range_spec.value_type),)
+    return f"{expression} <= %s", (cursor_parameter(end, range_spec.value_type),)
+
+
+def _cursor_aliases(expressions: tuple[str, ...]) -> str:
+    if len(expressions) == 1:
+        return f"{expressions[0]} AS __pg_cursor"
+    return ", ".join(
+        f"{expression} AS __pg_cursor_{index}"
+        for index, expression in enumerate(expressions, start=1)
+    )
+
+
+def build_keyset_query(
     user_query: str,
     requested_mode: str,
-    cursor: str,
-    start_after: str,
+    cursor_expressions: tuple[str, ...] | list[str],
+    last_values: tuple[Any, ...] | None,
     chunk_size: int,
-    end_value: str = "",
-    start_inclusive: bool = False,
-    cursor_type: str = "String",
+    range_spec: RangeSpec | None = None,
 ) -> ChunkQuery:
-    """Inject cursor filtering before LIMIT, avoiding a LIMIT around the whole query."""
-    cursor = _validate_cursor(cursor)
+    """Build a keyset block for one or an arbitrary number of cursor columns."""
+    expressions = tuple(_validate_cursor(value) for value in cursor_expressions)
+    if not expressions:
+        raise QueryBuildError("Укажите хотя бы одну колонку SQL-курсора.")
     if chunk_size <= 0:
         raise QueryBuildError("CHUNK_SIZE должен быть больше нуля.")
+    if last_values is not None and len(last_values) != len(expressions):
+        raise QueryBuildError("Количество значений не совпадает с количеством колонок курсора.")
+    if last_values is not None and any(value is None for value in last_values):
+        raise QueryBuildError("Все значения SQL-курсора должны быть NOT NULL.")
 
     query = user_query.strip()
     if query.endswith(";"):
@@ -253,51 +304,47 @@ def build_chunk_query(
         )
 
     parameters: list[Any] = []
-    start = start_after.strip()
-    end = end_value.strip()
+    clauses: list[str] = []
+    if last_values is not None:
+        if len(expressions) == 1:
+            clauses.append(f"{expressions[0]} > %s")
+        else:
+            placeholders = ", ".join(["%s"] * len(expressions))
+            clauses.append(f"({', '.join(expressions)}) > ({placeholders})")
+        parameters.extend(last_values)
+
+    range_clause, range_parameters = _range_clause(range_spec)
+    if range_clause:
+        clauses.append(range_clause)
+        parameters.extend(range_parameters)
+
     has_where = any(
         word.value == "WHERE" and from_word.start <= word.start < core_end
         for word in words
     )
-
-    clauses: list[str] = []
-    if start and end and start_inclusive:
-        clauses.append(f"{cursor} BETWEEN %s AND %s")
-        parameters.extend(
-            (cursor_parameter(start, cursor_type), cursor_parameter(end, cursor_type))
-        )
-    else:
-        if start:
-            operator = ">=" if start_inclusive else ">"
-            clauses.append(f"{cursor} {operator} %s")
-            parameters.append(cursor_parameter(start, cursor_type))
-        if end:
-            clauses.append(f"{cursor} <= %s")
-            parameters.append(cursor_parameter(end, cursor_type))
-
     if clauses:
         from_and_where += "\n" + ("AND " if has_where else "WHERE ") + " AND ".join(clauses)
 
     prefix = query[: select_word.end]
-    # SELECT fetches one lookahead row to detect a non-unique cursor at the
-    # chunk boundary before advancing past potentially unprocessed duplicates.
     parameters.append(chunk_size + 1 if mode == "select" else chunk_size)
+    cursor_sql = ", ".join(expressions)
+    aliases = _cursor_aliases(expressions)
 
     if mode == "base_key":
         sql = (
-            f"{prefix} {cursor} AS __pg_cursor {from_and_where} "
-            f"GROUP BY {cursor} ORDER BY {cursor} LIMIT %s"
+            f"{prefix} {aliases} {from_and_where} "
+            f"GROUP BY {cursor_sql} ORDER BY {cursor_sql} LIMIT %s"
         )
     elif mode == "count":
         sql = (
-            f"{prefix} {cursor} AS __pg_cursor, count(*) AS __pg_count "
+            f"{prefix} {aliases}, count(*) AS __pg_count "
             f"{from_and_where} "
-            f"GROUP BY {cursor} ORDER BY {cursor} LIMIT %s"
+            f"GROUP BY {cursor_sql} ORDER BY {cursor_sql} LIMIT %s"
         )
     else:
         sql = (
-            f"{prefix} {select_list}, {cursor} AS __pg_cursor "
-            f"{from_and_where} ORDER BY {cursor} LIMIT %s"
+            f"{prefix} {select_list}, {aliases} "
+            f"{from_and_where} ORDER BY {cursor_sql} LIMIT %s"
         )
 
     return ChunkQuery(
@@ -305,6 +352,41 @@ def build_chunk_query(
         parameters=tuple(parameters),
         mode=mode,
         source_is_count=is_count,
+        cursor_count=len(expressions),
+    )
+
+
+def build_chunk_query(
+    user_query: str,
+    requested_mode: str,
+    cursor: str,
+    start_after: str,
+    chunk_size: int,
+    end_value: str = "",
+    start_inclusive: bool = False,
+    cursor_type: str = "String",
+) -> ChunkQuery:
+    """Compatibility wrapper for the former single-cursor/range API."""
+    start = start_after.strip()
+    end = end_value.strip()
+    last_values = None
+    range_start = start if start_inclusive else ""
+    if start and not start_inclusive:
+        last_values = (cursor_parameter(start, cursor_type),)
+    range_spec = RangeSpec(
+        expression=cursor,
+        start_value=range_start,
+        end_value=end,
+        value_type=cursor_type,
+        enabled=bool(range_start or end),
+    )
+    return build_keyset_query(
+        user_query,
+        requested_mode,
+        (cursor,),
+        last_values,
+        chunk_size,
+        range_spec,
     )
 
 
@@ -314,23 +396,18 @@ class SnapshotQuery:
     parameters: tuple[Any, ...]
 
 
-def build_snapshot_query(
+def build_snapshot_query_with_range(
     user_query: str,
-    cursor: str,
-    start_value: str,
-    end_value: str,
-    cursor_type: str = "String",
+    range_spec: RangeSpec | None = None,
 ) -> SnapshotQuery:
-    """Add explicit bounds to the main SELECT without splitting its snapshot."""
+    """Add independent inclusive bounds without splitting the snapshot."""
     query = user_query.strip()
     if query.endswith(";"):
         query = query[:-1].rstrip()
-    start = start_value.strip()
-    end = end_value.strip()
-    if not start and not end:
+    range_clause, parameters = _range_clause(range_spec)
+    if not range_clause:
         return SnapshotQuery(query, ())
 
-    cursor = _validate_cursor(cursor)
     words = top_level_words(query)
     if not words:
         raise QueryBuildError("Пустой SQL-запрос.")
@@ -343,7 +420,7 @@ def build_snapshot_query(
             raise QueryBuildError("После WITH не найден основной SELECT.") from error
     else:
         raise QueryBuildError(
-            "Диапазон курсора в SNAPSHOT можно добавить только к SELECT или WITH...SELECT."
+            "Диапазон можно добавить только к SELECT или WITH...SELECT."
         )
 
     main_words = [word for word in words if word.start >= select_word.end]
@@ -371,32 +448,34 @@ def build_snapshot_query(
         for word in main_words
     )
 
-    clauses: list[str] = []
-    parameters: list[Any] = []
-    if start and end:
-        clauses.append(f"{cursor} BETWEEN %s AND %s")
-        parameters.extend(
-            (cursor_parameter(start, cursor_type), cursor_parameter(end, cursor_type))
-        )
-    else:
-        if start:
-            clauses.append(f"{cursor} >= %s")
-            parameters.append(cursor_parameter(start, cursor_type))
-        if end:
-            clauses.append(f"{cursor} <= %s")
-            parameters.append(cursor_parameter(end, cursor_type))
-
     before = query[:insert_at].rstrip()
     after = query[insert_at:].lstrip()
-    sql = (
-        before
-        + "\n"
-        + ("AND " if has_where else "WHERE ")
-        + " AND ".join(clauses)
-    )
+    sql = before + "\n" + ("AND " if has_where else "WHERE ") + range_clause
     if after:
         sql += "\n" + after
     return SnapshotQuery(sql, tuple(parameters))
+
+
+def build_snapshot_query(
+    user_query: str,
+    cursor: str,
+    start_value: str,
+    end_value: str,
+    cursor_type: str = "String",
+) -> SnapshotQuery:
+    """Compatibility wrapper for the former cursor-bound snapshot API."""
+    start = start_value.strip()
+    end = end_value.strip()
+    return build_snapshot_query_with_range(
+        user_query,
+        RangeSpec(
+            expression=cursor,
+            start_value=start,
+            end_value=end,
+            value_type=cursor_type,
+            enabled=bool(start or end),
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -405,7 +484,11 @@ class StrategyChoice:
     reason: str
 
 
-def choose_strategy(user_query: str, cursor: str, chunk_size: int) -> StrategyChoice:
+def choose_strategy(
+    user_query: str,
+    cursor: str | tuple[str, ...] | list[str],
+    chunk_size: int,
+) -> StrategyChoice:
     """Choose a safe default; complex SQL falls back to explicit one-pass mode."""
     if ":last_key" in user_query and ":chunk_size" in user_query:
         return StrategyChoice(
@@ -414,8 +497,9 @@ def choose_strategy(user_query: str, cursor: str, chunk_size: int) -> StrategyCh
             "используется пользовательский шаблон блока.",
         )
 
+    expressions = (cursor,) if isinstance(cursor, str) else tuple(cursor)
     try:
-        chunk = build_chunk_query(user_query, "auto", cursor, "", chunk_size)
+        chunk = build_keyset_query(user_query, "auto", expressions, None, chunk_size)
     except QueryBuildError as error:
         return StrategyChoice(
             "snapshot",
