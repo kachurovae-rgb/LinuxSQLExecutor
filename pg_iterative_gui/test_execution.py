@@ -206,6 +206,14 @@ class QueryBuilderTests(unittest.TestCase):
         choice = choose_strategy("WITH q AS (SELECT 1) SELECT * FROM q", "id", 100)
         self.assertEqual(choice.strategy, "snapshot")
 
+    def test_custom_chunk_help_contains_complete_template(self) -> None:
+        details = gui.STRATEGY_DETAILS["CUSTOM_CHUNK"]
+        self.assertIn("t.id AS __chunk_key", details)
+        self.assertIn("1 AS __chunk_count", details)
+        self.assertIn(":last_key IS NULL", details)
+        self.assertIn("LIMIT :chunk_size", details)
+        self.assertIn("GROUP BY t.id", details)
+
     def test_unsafe_grouped_query_is_rejected(self) -> None:
         with self.assertRaises(QueryBuildError):
             build_chunk_query(
@@ -238,6 +246,130 @@ class EditorAndCursorTests(unittest.TestCase):
         self.assertEqual(normalized, "2026-12-24 15:30:00")
         with self.assertRaises(ValueError):
             gui.parse_cursor_value("24.12.2026", "Date", "Тест")
+
+
+class ConnectionTests(unittest.TestCase):
+    def test_background_connection_emits_ready_without_password(self) -> None:
+        app = gui.Application.__new__(gui.Application)
+        app.events = queue.Queue()
+        app.connection_lock = threading.Lock()
+        app.connection = None
+        connection = FakeConnection()
+        app.connect = lambda _config: app.set_connection(connection)  # type: ignore[method-assign]
+        config = {
+            "host": "db.example.com",
+            "port": 5432,
+            "database": "reports",
+            "user": "reader",
+            "password": "secret",
+        }
+        app.connect_in_background(config)
+        events = []
+        while not app.events.empty():
+            events.append(app.events.get())
+        self.assertEqual([name for name, _payload in events], ["connection_state", "connection_ready"])
+        ready = next(payload for name, payload in events if name == "connection_ready")
+        self.assertEqual(ready, "reader@db.example.com:5432/reports")
+        self.assertNotIn("secret", str(events))
+
+    def test_widget_hold_restores_original_readonly_state(self) -> None:
+        class FakeWidget:
+            def __init__(self, state: str) -> None:
+                self.state = state
+
+            def cget(self, _name: str) -> str:
+                return self.state
+
+            def configure(self, state: str) -> None:
+                self.state = state
+
+        normal = FakeWidget("normal")
+        readonly = FakeWidget("readonly")
+        states: dict[str, str] = {}
+        gui.Application.hold_widgets([normal, readonly], True, states)
+        self.assertEqual((normal.state, readonly.state), ("disabled", "disabled"))
+        gui.Application.hold_widgets([normal, readonly], False, states)
+        self.assertEqual((normal.state, readonly.state), ("normal", "readonly"))
+
+
+class GuiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        try:
+            self.root = gui.tk.Tk()
+        except gui.tk.TclError as error:
+            self.skipTest(f"Графический дисплей недоступен: {error}")
+        self.root.withdraw()
+        self.app = gui.Application(self.root)
+
+    def tearDown(self) -> None:
+        if hasattr(self, "root"):
+            if self.app.poll_job:
+                self.root.after_cancel(self.app.poll_job)
+            self.app.close_connection(self.app.get_connection())
+            self.root.destroy()
+
+    def test_connection_indicator_collapse_and_parameter_hold(self) -> None:
+        app = self.app
+        self.assertEqual(app.connection_status_var.get(), "Не подключено")
+        app.set_connection(FakeConnection())
+        app.refresh_action_states()
+        self.assertEqual(app.connection_status_var.get(), "Подключено")
+        self.assertEqual(str(app.connect_button.cget("text")), "Отключить")
+        self.assertTrue(
+            all(str(widget.cget("state")) == "disabled" for widget in app.connection_controls)
+        )
+
+        app.set_running(True)
+        self.assertTrue(
+            all(str(widget.cget("state")) == "disabled" for widget in app.parameter_controls)
+        )
+        app.set_running(False)
+        self.assertEqual(str(app.parameter_controls[0].cget("state")), "normal")
+        self.assertEqual(str(app.parameter_controls[3].cget("state")), "readonly")
+
+        app.set_connection_section_collapsed(True)
+        self.assertEqual(app.connection_body.winfo_manager(), "")
+        app.set_connection_section_collapsed(False)
+        self.assertEqual(app.connection_body.winfo_manager(), "pack")
+
+    def test_date_placeholder_is_not_a_cursor_value(self) -> None:
+        app = self.app
+        app.cursor_type_var.set("Date")
+        self.assertTrue(app.start_entry.placeholder_visible)
+        self.assertTrue(app.end_entry.placeholder_visible)
+        self.assertEqual(app.start_entry.get_value(), "")
+        self.assertEqual(str(app.start_entry.cget("foreground")), "#888888")
+
+        app.start_entry._on_focus_in()
+        app.start_entry.insert(0, "24.12.2026 15:30:00")
+        self.assertEqual(app.start_entry.get_value(), "24.12.2026 15:30:00")
+        app.cursor_type_var.set("Number")
+        self.assertFalse(app.end_entry.placeholder_visible)
+        self.assertEqual(app.end_entry.get_value(), "")
+
+    def test_help_close_button_has_reserved_visible_space(self) -> None:
+        self.app.show_strategy_help()
+        dialog = next(
+            widget
+            for widget in reversed(self.root.winfo_children())
+            if isinstance(widget, gui.tk.Toplevel)
+        )
+        close_button = next(
+            widget
+            for widget in dialog.winfo_children()
+            if isinstance(widget, gui.ttk.Button)
+            and str(widget.cget("text")) == "Закрыть"
+        )
+        self.root.deiconify()
+        dialog.deiconify()
+        self.root.update()
+        self.assertEqual(close_button.winfo_manager(), "grid")
+        self.assertGreater(close_button.winfo_height(), 20)
+        self.assertLessEqual(
+            close_button.winfo_y() + close_button.winfo_height(),
+            dialog.winfo_height(),
+        )
+        dialog.destroy()
 
 
 class ExecutionTests(unittest.TestCase):
@@ -322,6 +454,33 @@ class ExecutionTests(unittest.TestCase):
             events.append(app.events.get())
         return events, list(self.directory.glob("query_result_*.txt"))
 
+    def test_existing_manual_connection_is_reused_and_retained(self) -> None:
+        connection = FakeConnection()
+        app = self.make_app(connection)
+        app.set_connection(connection)
+
+        def unexpected_connect(_config: dict) -> FakeConnection:
+            raise AssertionError("Запрос не должен создавать новое подключение")
+
+        app.connect = unexpected_connect  # type: ignore[method-assign]
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(self.config(), None, False)
+        events = []
+        while not app.events.empty():
+            events.append(app.events.get())
+        self.assertIn("done", [name for name, _payload in events])
+        self.assertIs(app.get_connection(), connection)
+
+    def test_completion_report_counts_keyset_blocks_and_rows(self) -> None:
+        events, _files = self.run_query(FakeConnection(source=[0, 1, 2, 3, 4]))
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 3. Отобрано записей: 5",
+            logs,
+        )
+
     def test_recovery_conflict_retries_same_cursor(self) -> None:
         events, files = self.run_query(FakeConnection(failure=(1, "40001")))
         self.assertIn("done", [name for name, _payload in events])
@@ -355,6 +514,11 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(), ["count(*)", "3"]
         )
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 2. Отобрано записей: 3",
+            logs,
+        )
 
     def test_count_checkpoint_resume_keeps_accumulated_total(self) -> None:
         connection = FakeConnection(
@@ -368,12 +532,18 @@ class ExecutionTests(unittest.TestCase):
             files[0].read_text(encoding="utf-8").splitlines(), ["count(*)", "2"]
         )
         state = json.loads(self.progress.read_text(encoding="utf-8"))
+        self.assertEqual(state["blocks_completed"], 1)
 
         resumed = FakeConnection(source=connection.source, mode="base_count")
         events, _files = self.run_query(resumed, state, resume=True)
         self.assertIn("done", [name for name, _payload in events], events)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(), ["count(*)", "3"]
+        )
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 2. Отобрано записей: 3",
+            logs,
         )
 
     def test_custom_chunk_uses_template_and_hides_service_columns(self) -> None:
@@ -384,6 +554,11 @@ class ExecutionTests(unittest.TestCase):
             files[0].read_text(encoding="utf-8").splitlines(),
             ["id", "0", "1", "2", "3", "4"],
         )
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 4. Отобрано записей: 5",
+            logs,
+        )
 
     def test_snapshot_executes_arbitrary_query_once(self) -> None:
         connection = FakeConnection(source=[1, 2, 3], mode="snapshot")
@@ -391,6 +566,11 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("done", [name for name, _payload in events], events)
         self.assertEqual(
             files[0].read_text(encoding="utf-8").splitlines(), ["id", "1", "2", "3"]
+        )
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 1. Отобрано записей: 3",
+            logs,
         )
 
     def test_nonunique_cursor_boundary_is_rejected_without_progress(self) -> None:

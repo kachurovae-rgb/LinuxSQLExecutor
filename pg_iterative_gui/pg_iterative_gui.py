@@ -101,21 +101,40 @@ LIMIT 1000;
 
 Для исходного COUNT(*) сохраняется количество уникальных ключей. Для исходной выборки сохраняется одна строка на ключ.""",
     "CUSTOM_CHUNK": """Как работает стратегия
-Пользователь пишет шаблон, который получает границы очередной части и возвращает позицию для продолжения. Это позволяет разбивать сложные запросы, но требует понимания их логики.
+Пользователь сам описывает SQL одной части. Утилита подставляет параметры, выполняет шаблон, запоминает последний __chunk_key и передаёт его следующему вызову как :last_key.
 
-Обязательные параметры шаблона
-:last_key — позиция предыдущей части;
-:chunk_size — желаемый размер части.
+Полный пример: подсчёт уникальных t.id
+SELECT
+    t.id AS __chunk_key,
+    1 AS __chunk_count
+FROM tran AS t
+JOIN doer AS d ON d.tranid = t.id
+WHERE d."role" = 'Phase1Interface'
+  AND d.partyid = '55'
+  AND (:last_key IS NULL OR t.id > CAST(:last_key AS bigint))
+  AND (:start_key IS NULL OR t.id >= CAST(:start_key AS bigint))
+  AND (:end_key IS NULL OR t.id <= CAST(:end_key AS bigint))
+GROUP BY t.id
+ORDER BY t.id
+LIMIT :chunk_size;
 
-Необязательные параметры
-:start_key, :end_key, :chunk_offset.
+Как читать этот шаблон
+1. При первом вызове :last_key равен NULL, поэтому условие продолжения не отсекает записи. После каждой непустой части утилита берёт __chunk_key из её последней строки и передаёт в следующий вызов.
+2. :start_key и :end_key — начальная и конечная границы из интерфейса. Они необязательны: NULL означает отсутствие границы. CAST приведён для числового t.id; для другого типа курсора укажите подходящий тип PostgreSQL.
+3. GROUP BY t.id убирает дубли JOIN. Поле __chunk_count = 1 означает, что каждый уникальный t.id увеличивает итог на единицу. Утилита суммирует эти значения и записывает только итоговое число.
+4. ORDER BY t.id обязателен для стабильного порядка. LIMIT :chunk_size ограничивает часть значением «Записей на блок».
+5. Пустой результат завершает выполнение. Без __chunk_finished после последней непустой части может потребоваться ещё один вызов, который вернёт ноль строк.
 
 Служебные поля результата
-__chunk_key — позиция для продолжения, обязательна для непустого результата;
-__chunk_count — число для суммирования, если нужен только итог;
-__chunk_finished — признак последней части.
+__chunk_key — позиция продолжения; обязательна для каждой непустой строки, не должна быть NULL и должна монотонно возрастать;
+__chunk_count — необязательное число для суммирования; если его нет, обычные столбцы результата записываются в файл;
+__chunk_finished — необязательное логическое поле; TRUE в последней строке завершает выполнение после текущей части.
 
-Пустой результат завершает выполнение. Служебные поля не записываются в файл.""",
+Дополнительный параметр
+:chunk_offset — число строк, возвращённых предыдущими частями. Он нужен только шаблонам, которые сознательно используют OFFSET; в примере выше он не требуется.
+
+Важно
+Утилита подставляет значения и сохраняет позицию, но не может проверить смысл пользовательского разбиения. Убедитесь, что каждая запись обрабатывается ровно один раз. Служебные поля __chunk_key, __chunk_count и __chunk_finished в выгрузку не попадают.""", 
     "SNAPSHOT": """Как работает стратегия
 Утилита отправляет исходный SQL без изменений. PostgreSQL выполняет его одним оператором и возвращает результат на одном снапшоте данных.
 
@@ -181,6 +200,13 @@ def write_count_result(path: Path, total_count: int) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
+
+
+def completion_report(blocks_completed: int, selected_records: int) -> str:
+    return (
+        f"Выполнение завершено. Выполнено блоков: {blocks_completed}. "
+        f"Отобрано записей: {selected_records}"
+    )
 
 
 def load_profiles() -> dict[str, dict[str, Any]]:
@@ -267,6 +293,50 @@ class SqlErrorDialog(tk.Toplevel):
         self.clipboard_append(details)
 
 
+class PlaceholderEntry(ttk.Entry):
+    """Entry with an optional grey placeholder that never becomes its value."""
+
+    def __init__(self, *args: Any, placeholder: str = "", **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.placeholder = placeholder
+        self.placeholder_enabled = False
+        self.placeholder_visible = False
+        self.normal_foreground = str(self.cget("foreground")) or "#000000"
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+
+    def set_placeholder_enabled(self, enabled: bool) -> None:
+        self.placeholder_enabled = enabled
+        if not enabled:
+            self.hide_placeholder()
+        elif not self.get() and self.focus_get() != self:
+            self.show_placeholder()
+
+    def show_placeholder(self) -> None:
+        if not self.placeholder_enabled or self.placeholder_visible or self.get():
+            return
+        self.placeholder_visible = True
+        self.insert(0, self.placeholder)
+        self.configure(foreground="#888888")
+
+    def hide_placeholder(self) -> None:
+        if not self.placeholder_visible:
+            return
+        self.delete(0, "end")
+        self.placeholder_visible = False
+        self.configure(foreground=self.normal_foreground)
+
+    def get_value(self) -> str:
+        return "" if self.placeholder_visible else self.get()
+
+    def _on_focus_in(self, _event: Any = None) -> None:
+        self.hide_placeholder()
+
+    def _on_focus_out(self, _event: Any = None) -> None:
+        if self.placeholder_enabled and not self.get():
+            self.show_placeholder()
+
+
 class Application:
     DEFAULT_SQL = ""
 
@@ -283,6 +353,12 @@ class Application:
         self.connection_lock = threading.Lock()
         self.connection: Any = None
         self.running = False
+        self.connecting = False
+        self.connection_collapsed = False
+        self.parameter_controls: list[Any] = []
+        self.connection_controls: list[Any] = []
+        self.parameter_states: dict[str, str] = {}
+        self.connection_states: dict[str, str] = {}
 
         try:
             self.profiles = load_profiles()
@@ -312,10 +388,12 @@ class Application:
         )
         self.status_var = tk.StringVar(value="Готово")
         self.result_var = tk.StringVar()
+        self.connection_status_var = tk.StringVar(value="Не подключено")
 
         self._build_interface()
         self.refresh_profile_list()
-        self.root.after(100, self.poll_events)
+        self.refresh_action_states()
+        self.poll_job = self.root.after(100, self.poll_events)
 
         if self.profile_load_error:
             self.root.after(
@@ -329,79 +407,113 @@ class Application:
         container = ttk.Frame(self.root, padding=10)
         container.pack(fill="both", expand=True)
 
-        connection = ttk.LabelFrame(container, text="Подключение", padding=10)
+        connection = ttk.LabelFrame(container, padding=6)
         connection.pack(fill="x")
-        connection.columnconfigure(1, weight=1)
-        connection.columnconfigure(3, weight=1)
+        connection_header = ttk.Frame(connection)
+        connection_header.pack(fill="x")
+        self.connection_toggle = ttk.Button(
+            connection_header,
+            text="▾ Подключение",
+            width=18,
+            command=self.toggle_connection_section,
+        )
+        self.connection_toggle.pack(side="left")
+        self.connection_indicator = ttk.Label(
+            connection_header, text="●", foreground="#888888", font=("TkDefaultFont", 13)
+        )
+        self.connection_indicator.pack(side="right", padx=(6, 2))
+        ttk.Label(
+            connection_header, textvariable=self.connection_status_var
+        ).pack(side="right")
 
-        ttk.Label(connection, text="Сохранённое подключение:").grid(
+        self.connection_body = ttk.Frame(connection, padding=(4, 8, 4, 4))
+        self.connection_body.pack(fill="x")
+        body = self.connection_body
+        body.columnconfigure(1, weight=1)
+        body.columnconfigure(3, weight=1)
+
+        ttk.Label(body, text="Сохранённое подключение:").grid(
             row=0, column=0, sticky="w", padx=(0, 6), pady=4
         )
         self.profile_combo = ttk.Combobox(
-            connection, textvariable=self.profile_var, state="readonly"
+            body, textvariable=self.profile_var, state="readonly"
         )
         self.profile_combo.grid(row=0, column=1, columnspan=2, sticky="ew", pady=4)
         self.profile_combo.bind("<<ComboboxSelected>>", self.select_profile)
         self.delete_profile_button = ttk.Button(
-            connection, text="Удалить", command=self.delete_profile
+            body, text="Удалить", command=self.delete_profile
         )
-        self.delete_profile_button.grid(row=0, column=3, sticky="e", pady=4)
+        self.delete_profile_button.grid(row=0, column=4, sticky="e", pady=4)
 
-        ttk.Label(connection, text="Имя профиля:").grid(
+        ttk.Label(body, text="Имя профиля:").grid(
             row=1, column=0, sticky="w", padx=(0, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.profile_name_var).grid(
-            row=1, column=1, columnspan=2, sticky="ew", pady=4
+        profile_name_entry = ttk.Entry(body, textvariable=self.profile_name_var)
+        profile_name_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=4)
+        save_profile_button = ttk.Button(
+            body, text="Сохранить профиль", command=self.save_profile
         )
-        ttk.Button(connection, text="Сохранить профиль", command=self.save_profile).grid(
-            row=1, column=3, sticky="e", pady=4
-        )
+        save_profile_button.grid(row=1, column=4, sticky="e", pady=4)
 
-        ttk.Label(connection, text="Хост:").grid(
+        ttk.Label(body, text="Хост:").grid(
             row=2, column=0, sticky="w", padx=(0, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.host_var).grid(
-            row=2, column=1, sticky="ew", pady=4
-        )
-        ttk.Label(connection, text="Порт:").grid(
+        host_entry = ttk.Entry(body, textvariable=self.host_var)
+        host_entry.grid(row=2, column=1, sticky="ew", pady=4)
+        ttk.Label(body, text="Порт:").grid(
             row=2, column=2, sticky="w", padx=(12, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.port_var, width=12).grid(
-            row=2, column=3, sticky="w", pady=4
-        )
+        port_entry = ttk.Entry(body, textvariable=self.port_var, width=12)
+        port_entry.grid(row=2, column=3, columnspan=2, sticky="ew", pady=4)
 
-        ttk.Label(connection, text="База данных:").grid(
+        ttk.Label(body, text="База данных:").grid(
             row=3, column=0, sticky="w", padx=(0, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.database_var).grid(
-            row=3, column=1, sticky="ew", pady=4
-        )
-        ttk.Label(connection, text="SSL mode:").grid(
+        database_entry = ttk.Entry(body, textvariable=self.database_var)
+        database_entry.grid(row=3, column=1, sticky="ew", pady=4)
+        ttk.Label(body, text="SSL mode:").grid(
             row=3, column=2, sticky="w", padx=(12, 6), pady=4
         )
-        ttk.Combobox(
-            connection,
+        sslmode_combo = ttk.Combobox(
+            body,
             textvariable=self.sslmode_var,
             values=("disable", "allow", "prefer", "require", "verify-ca", "verify-full"),
             width=12,
             state="readonly",
-        ).grid(row=3, column=3, sticky="w", pady=4)
+        )
+        sslmode_combo.grid(row=3, column=3, columnspan=2, sticky="ew", pady=4)
 
-        ttk.Label(connection, text="Пользователь:").grid(
+        ttk.Label(body, text="Пользователь:").grid(
             row=4, column=0, sticky="w", padx=(0, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.user_var).grid(
-            row=4, column=1, sticky="ew", pady=4
-        )
-        ttk.Label(connection, text="Пароль:").grid(
+        user_entry = ttk.Entry(body, textvariable=self.user_var)
+        user_entry.grid(row=4, column=1, sticky="ew", pady=4)
+        ttk.Label(body, text="Пароль:").grid(
             row=4, column=2, sticky="w", padx=(12, 6), pady=4
         )
-        ttk.Entry(connection, textvariable=self.password_var, show="●").grid(
-            row=4, column=3, sticky="ew", pady=4
+        password_entry = ttk.Entry(body, textvariable=self.password_var, show="●")
+        password_entry.grid(row=4, column=3, sticky="ew", pady=4)
+        self.connect_button = ttk.Button(
+            body, text="Подключение", command=self.toggle_database_connection
         )
+        self.connect_button.grid(row=4, column=4, sticky="e", padx=(8, 0), pady=4)
+        self.connection_controls = [
+            self.profile_combo,
+            self.delete_profile_button,
+            profile_name_entry,
+            save_profile_button,
+            host_entry,
+            port_entry,
+            database_entry,
+            sslmode_combo,
+            user_entry,
+            password_entry,
+        ]
 
-        sql_frame = ttk.LabelFrame(container, text="SQL-запрос", padding=8)
-        sql_frame.pack(fill="both", expand=True, pady=(10, 8))
+        panes = ttk.Panedwindow(container, orient="vertical")
+        panes.pack(fill="both", expand=True, pady=(10, 0))
+        sql_frame = ttk.LabelFrame(panes, text="SQL-запрос", padding=8)
+        panes.add(sql_frame, weight=4)
         ttk.Label(
             sql_frame,
             text=(
@@ -411,90 +523,110 @@ class Application:
             foreground="#444444",
         ).pack(anchor="w", pady=(0, 5))
         self.sql_text = PostgreSqlEditor(
-            sql_frame, height=15, wrap="none", undo=True, font=("TkFixedFont", 10)
+            sql_frame, height=14, wrap="none", undo=True, font=("TkFixedFont", 10)
         )
         self.sql_text.pack(fill="both", expand=True)
         self.sql_text.insert("1.0", self.DEFAULT_SQL)
 
-        parameters = ttk.LabelFrame(container, text="Параметры выполнения", padding=10)
+        lower_frame = ttk.Frame(panes)
+        panes.add(lower_frame, weight=3)
+        parameters = ttk.LabelFrame(lower_frame, text="Параметры выполнения", padding=10)
         parameters.pack(fill="x")
         ttk.Label(parameters, text="Записей на блок:").grid(
             row=0, column=0, sticky="w", padx=(0, 6)
         )
-        ttk.Entry(parameters, textvariable=self.chunk_var, width=12).grid(
-            row=0, column=1, sticky="w"
-        )
+        chunk_entry = ttk.Entry(parameters, textvariable=self.chunk_var, width=12)
+        chunk_entry.grid(row=0, column=1, sticky="w")
         ttk.Label(parameters, text="Пауза после ошибки, сек.:").grid(
             row=0, column=2, sticky="w", padx=(20, 6)
         )
-        ttk.Entry(parameters, textvariable=self.delay_var, width=12).grid(
-            row=0, column=3, sticky="w"
-        )
+        delay_entry = ttk.Entry(parameters, textvariable=self.delay_var, width=12)
+        delay_entry.grid(row=0, column=3, sticky="w")
         ttk.Label(parameters, text="Повторов блока:").grid(
             row=0, column=4, sticky="w", padx=(20, 6)
         )
-        ttk.Entry(parameters, textvariable=self.retries_var, width=12).grid(
-            row=0, column=5, sticky="w"
-        )
+        retries_entry = ttk.Entry(parameters, textvariable=self.retries_var, width=12)
+        retries_entry.grid(row=0, column=5, sticky="w")
 
         ttk.Label(parameters, text="Режим:").grid(
             row=1, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
         )
         mode_controls = ttk.Frame(parameters)
         mode_controls.grid(row=1, column=1, sticky="w", pady=(10, 0))
-        ttk.Combobox(
+        mode_combo = ttk.Combobox(
             mode_controls,
             textvariable=self.mode_var,
             values=("Авто", "KEYSET", "BASE_KEY", "CUSTOM_CHUNK", "SNAPSHOT"),
             state="readonly",
             width=12,
-        ).pack(side="left")
-        ttk.Button(
+        )
+        mode_combo.pack(side="left")
+        help_button = ttk.Button(
             mode_controls, text="?", width=3, command=self.show_strategy_help
-        ).pack(side="left", padx=(5, 0))
+        )
+        help_button.pack(side="left", padx=(5, 0))
         ttk.Label(parameters, text="SQL-курсор (например, t.id):").grid(
             row=1, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
         )
-        ttk.Entry(parameters, textvariable=self.cursor_var, width=20).grid(
-            row=1, column=3, sticky="w", pady=(10, 0)
-        )
+        cursor_entry = ttk.Entry(parameters, textvariable=self.cursor_var, width=20)
+        cursor_entry.grid(row=1, column=3, sticky="w", pady=(10, 0))
         ttk.Label(parameters, text="Тип курсора:").grid(
             row=1, column=4, sticky="w", padx=(20, 6), pady=(10, 0)
         )
-        ttk.Combobox(
+        cursor_type_combo = ttk.Combobox(
             parameters,
             textvariable=self.cursor_type_var,
             values=("String", "Number", "Date"),
             state="readonly",
             width=12,
-        ).grid(row=1, column=5, sticky="w", pady=(10, 0))
+        )
+        cursor_type_combo.grid(row=1, column=5, sticky="w", pady=(10, 0))
 
         ttk.Label(parameters, text="Начальное значение курсора:").grid(
             row=2, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
         )
-        ttk.Entry(parameters, textvariable=self.start_after_var, width=20).grid(
-            row=2, column=1, sticky="w", pady=(10, 0)
+        self.start_entry = PlaceholderEntry(
+            parameters,
+            textvariable=self.start_after_var,
+            width=20,
+            placeholder="ДД.ММ.ГГГГ ЧЧ:ММ:СС",
         )
+        self.start_entry.grid(row=2, column=1, sticky="w", pady=(10, 0))
         ttk.Label(parameters, text="Конечное значение курсора:").grid(
             row=2, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
         )
-        ttk.Entry(parameters, textvariable=self.end_value_var, width=20).grid(
-            row=2, column=3, sticky="w", pady=(10, 0)
+        self.end_entry = PlaceholderEntry(
+            parameters,
+            textvariable=self.end_value_var,
+            width=20,
+            placeholder="ДД.ММ.ГГГГ ЧЧ:ММ:СС",
         )
-        ttk.Label(parameters, text="Дата: ДД.ММ.ГГГГ ЧЧ:ММ:СС").grid(
-            row=2, column=4, columnspan=2, sticky="w", padx=(20, 0), pady=(10, 0)
-        )
+        self.end_entry.grid(row=2, column=3, sticky="w", pady=(10, 0))
         ttk.Label(
             parameters,
             textvariable=self.strategy_description_var,
             wraplength=900,
             foreground="#444444",
         ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(10, 0))
+        self.parameter_controls = [
+            chunk_entry,
+            delay_entry,
+            retries_entry,
+            mode_combo,
+            help_button,
+            cursor_entry,
+            cursor_type_combo,
+            self.start_entry,
+            self.end_entry,
+        ]
         self.mode_var.trace_add(
             "write", lambda *_args: self.update_strategy_description()
         )
+        self.cursor_type_var.trace_add(
+            "write", lambda *_args: self.update_cursor_placeholders()
+        )
 
-        controls = ttk.Frame(container)
+        controls = ttk.Frame(lower_frame)
         controls.pack(fill="x", pady=10)
         self.run_button = ttk.Button(controls, text="Выполнить", command=self.start)
         self.run_button.pack(side="left")
@@ -506,18 +638,70 @@ class Application:
         self.progress.pack(side="left", padx=12)
 
         ttk.Label(
-            container, textvariable=self.status_var, font=("TkDefaultFont", 10, "bold")
+            lower_frame, textvariable=self.status_var, font=("TkDefaultFont", 10, "bold")
         ).pack(anchor="w")
         ttk.Label(
-            container, textvariable=self.result_var, wraplength=1000, foreground="#165a91"
+            lower_frame, textvariable=self.result_var, wraplength=1000, foreground="#165a91"
         ).pack(anchor="w", pady=(3, 6))
 
-        log_frame = ttk.LabelFrame(container, text="Ход выполнения", padding=5)
-        log_frame.pack(fill="both", expand=False)
+        log_frame = ttk.LabelFrame(lower_frame, text="Ход выполнения", padding=5)
+        log_frame.pack(fill="both", expand=True)
         self.log_text = scrolledtext.ScrolledText(
-            log_frame, height=9, state="disabled", wrap="word", font=("TkFixedFont", 9)
+            log_frame, height=7, state="disabled", wrap="word", font=("TkFixedFont", 9)
         )
         self.log_text.pack(fill="both", expand=True)
+        self.update_cursor_placeholders()
+
+    @staticmethod
+    def hold_widgets(
+        widgets: list[Any], hold: bool, saved_states: dict[str, str]
+    ) -> None:
+        for widget in widgets:
+            key = str(widget)
+            if hold:
+                if key not in saved_states:
+                    saved_states[key] = str(widget.cget("state"))
+                widget.configure(state="disabled")
+            elif key in saved_states:
+                widget.configure(state=saved_states.pop(key))
+
+    def refresh_action_states(self) -> None:
+        connected = self.connection_is_usable(self.get_connection())
+        self.connection_indicator.configure(
+            foreground="#20a44a" if connected else "#888888"
+        )
+        self.connection_status_var.set("Подключено" if connected else "Не подключено")
+        self.hold_widgets(
+            self.connection_controls,
+            self.running or self.connecting or connected,
+            self.connection_states,
+        )
+        self.hold_widgets(self.parameter_controls, self.running, self.parameter_states)
+        self.connect_button.configure(
+            text="Отключить" if connected else "Подключение",
+            state="disabled" if self.running or self.connecting else "normal",
+        )
+        self.run_button.configure(
+            state="disabled" if self.running or self.connecting else "normal"
+        )
+        self.stop_button.configure(state="normal" if self.running else "disabled")
+
+    def toggle_connection_section(self) -> None:
+        self.set_connection_section_collapsed(not self.connection_collapsed)
+
+    def set_connection_section_collapsed(self, collapsed: bool) -> None:
+        self.connection_collapsed = collapsed
+        if collapsed:
+            self.connection_body.pack_forget()
+            self.connection_toggle.configure(text="▸ Подключение")
+        else:
+            self.connection_body.pack(fill="x")
+            self.connection_toggle.configure(text="▾ Подключение")
+
+    def update_cursor_placeholders(self) -> None:
+        enabled = self.cursor_type_var.get() == "Date"
+        self.start_entry.set_placeholder_enabled(enabled)
+        self.end_entry.set_placeholder_enabled(enabled)
 
     def update_strategy_description(self) -> None:
         descriptions = {
@@ -532,13 +716,15 @@ class Application:
     def show_strategy_help(self) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("Как выбрать стратегию")
-        dialog.geometry("850x570")
-        dialog.minsize(600, 400)
+        dialog.geometry("850x620")
+        dialog.minsize(600, 450)
         dialog.transient(self.root)
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
         text = scrolledtext.ScrolledText(
             dialog, wrap="word", font=("TkDefaultFont", 11), padx=16, pady=14
         )
-        text.pack(fill="both", expand=True)
+        text.grid(row=0, column=0, sticky="nsew")
         text.insert(
             "end",
             "Обычно достаточно режима «Авто». Ниже — простое описание каждой "
@@ -562,21 +748,27 @@ class Application:
                 lambda _event, strategy=name: self.show_strategy_detail(strategy),
             )
         text.configure(state="disabled")
-        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).pack(pady=10)
+        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).grid(
+            row=1, column=0, pady=10
+        )
 
     def show_strategy_detail(self, strategy: str) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title(f"Стратегия {strategy}")
-        dialog.geometry("800x570")
-        dialog.minsize(550, 400)
+        dialog.geometry("850x650")
+        dialog.minsize(600, 450)
         dialog.transient(self.root)
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
         text = scrolledtext.ScrolledText(
             dialog, wrap="word", font=("TkDefaultFont", 10), padx=14, pady=14
         )
-        text.pack(fill="both", expand=True)
+        text.grid(row=0, column=0, sticky="nsew")
         text.insert("1.0", STRATEGY_DETAILS[strategy])
         text.configure(state="disabled")
-        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).pack(pady=10)
+        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).grid(
+            row=1, column=0, pady=10
+        )
 
     def refresh_profile_list(self) -> None:
         names = sorted(self.profiles)
@@ -660,6 +852,35 @@ class Application:
         self.refresh_profile_list()
         self.status_var.set("Профиль удалён.")
 
+    def parse_connection_settings(self) -> dict[str, Any] | None:
+        host = self.host_var.get().strip()
+        database = self.database_var.get().strip()
+        user = self.user_var.get().strip()
+        if not host or not database or not user:
+            messagebox.showwarning(
+                "Подключение",
+                "Заполните хост, базу данных и пользователя.",
+                parent=self.root,
+            )
+            return None
+        try:
+            port = int(self.port_var.get())
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(
+                "Подключение", "Некорректный порт.", parent=self.root
+            )
+            return None
+        return {
+            "host": host,
+            "port": port,
+            "database": database,
+            "sslmode": self.sslmode_var.get(),
+            "user": user,
+            "password": self.password_var.get(),
+        }
+
     def parse_settings(self) -> tuple[int, int, int] | None:
         try:
             chunk_size = int(self.chunk_var.get())
@@ -685,8 +906,8 @@ class Application:
             "database": self.database_var.get().strip(),
             "mode": self.mode_var.get(),
             "cursor": self.cursor_var.get().strip(),
-            "start_after": self.start_after_var.get().strip(),
-            "end_key": self.end_value_var.get().strip(),
+            "start_after": self.start_entry.get_value().strip(),
+            "end_key": self.end_entry.get_value().strip(),
             "cursor_type": self.cursor_type_var.get(),
         }
 
@@ -747,22 +968,21 @@ class Application:
             return
 
         query = normalize_sql(sanitize_sql_text(self.sql_text.get("1.0", "end")))
-        host = self.host_var.get().strip()
-        database = self.database_var.get().strip()
-        user = self.user_var.get().strip()
-        if not query or not host or not database or not user:
+        if not query:
+            messagebox.showwarning(
+                "Запуск", "Введите SQL-запрос.", parent=self.root
+            )
+            return
+        if not self.connection_is_usable(self.get_connection()):
             messagebox.showwarning(
                 "Запуск",
-                "Заполните хост, базу данных, пользователя и SQL-запрос.",
+                "Сначала установите подключение кнопкой «Подключение» "
+                "в разделе подключения.",
                 parent=self.root,
             )
             return
-        try:
-            port = int(self.port_var.get())
-            if not 1 <= port <= 65535:
-                raise ValueError
-        except ValueError:
-            messagebox.showwarning("Запуск", "Некорректный порт.", parent=self.root)
+        connection_settings = self.parse_connection_settings()
+        if connection_settings is None:
             return
 
         settings = self.parse_settings()
@@ -773,10 +993,10 @@ class Application:
         cursor_type = self.cursor_type_var.get()
         try:
             start_after, start_comparable = parse_cursor_value(
-                self.start_after_var.get(), cursor_type, "Начальное значение курсора"
+                self.start_entry.get_value(), cursor_type, "Начальное значение курсора"
             )
             end_key, end_comparable = parse_cursor_value(
-                self.end_value_var.get(), cursor_type, "Конечное значение курсора"
+                self.end_entry.get_value(), cursor_type, "Конечное значение курсора"
             )
             if (
                 start_comparable is not None
@@ -862,12 +1082,7 @@ class Application:
 
         config = {
             "identity": identity,
-            "host": host,
-            "port": port,
-            "database": database,
-            "sslmode": self.sslmode_var.get(),
-            "user": user,
-            "password": self.password_var.get(),
+            **connection_settings,
             "chunk_size": chunk_size,
             "delay": delay,
             "max_retries": max_retries,
@@ -893,8 +1108,7 @@ class Application:
 
     def set_running(self, running: bool) -> None:
         self.running = running
-        self.run_button.configure(state="disabled" if running else "normal")
-        self.stop_button.configure(state="normal" if running else "disabled")
+        self.refresh_action_states()
         if running:
             self.progress.start(12)
         else:
@@ -915,6 +1129,21 @@ class Application:
                     self.log(payload)
                 elif event == "status":
                     self.status_var.set(payload)
+                elif event == "connection_state":
+                    self.refresh_action_states()
+                elif event == "connection_ready":
+                    self.connecting = False
+                    self.refresh_action_states()
+                    self.status_var.set(f"Подключение установлено: {payload}")
+                    self.log(f"Подключение установлено: {payload}")
+                    self.set_connection_section_collapsed(True)
+                elif event == "connection_error":
+                    self.connecting = False
+                    self.refresh_action_states()
+                    self.status_var.set("Ошибка подключения")
+                    messagebox.showerror(
+                        "Ошибка подключения", str(payload), parent=self.root
+                    )
                 elif event == "done":
                     self.set_running(False)
                     self.status_var.set("Запрос выполнен")
@@ -937,14 +1166,27 @@ class Application:
                     SqlErrorDialog(self.root, details, output_file)
         except queue.Empty:
             pass
-        self.root.after(100, self.poll_events)
+        self.poll_job = self.root.after(100, self.poll_events)
 
     def emit(self, event: str, payload: Any) -> None:
         self.events.put((event, payload))
 
+    def get_connection(self) -> Any:
+        with self.connection_lock:
+            return self.connection
+
     def set_connection(self, connection: Any) -> None:
         with self.connection_lock:
             self.connection = connection
+        self.emit("connection_state", self.connection_is_usable(connection))
+
+    @staticmethod
+    def connection_is_usable(connection: Any) -> bool:
+        return bool(
+            connection is not None
+            and not getattr(connection, "closed", False)
+            and not getattr(connection, "broken", False)
+        )
 
     def close_connection(self, connection: Any) -> None:
         if connection is None:
@@ -953,23 +1195,79 @@ class Application:
             connection.close()
         except Exception:
             pass
-        self.set_connection(None)
+        with self.connection_lock:
+            if self.connection is connection:
+                self.connection = None
+        self.emit(
+            "connection_state", self.connection_is_usable(self.get_connection())
+        )
+
+    def retain_connection(self, connection: Any) -> None:
+        if self.connection_is_usable(connection):
+            self.set_connection(connection)
+        else:
+            self.close_connection(connection)
 
     def connect(self, config: dict[str, Any]) -> Any:
-        connection = psycopg.connect(
-            host=config["host"],
-            port=config["port"],
-            dbname=config["database"],
-            user=config["user"],
-            password=config["password"],
-            sslmode=config["sslmode"],
-            connect_timeout=10,
-            application_name="pg_iterative_gui",
-            autocommit=True,
-        )
-        connection.execute("SET default_transaction_read_only = ON")
+        connection = None
+        try:
+            connection = psycopg.connect(
+                host=config["host"],
+                port=config["port"],
+                dbname=config["database"],
+                user=config["user"],
+                password=config["password"],
+                sslmode=config["sslmode"],
+                connect_timeout=10,
+                application_name="pg_iterative_gui",
+                autocommit=True,
+            )
+            connection.execute("SET default_transaction_read_only = ON")
+        except Exception:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            raise
         self.set_connection(connection)
         return connection
+
+    def toggle_database_connection(self) -> None:
+        if self.running or self.connecting:
+            return
+        existing = self.get_connection()
+        if self.connection_is_usable(existing):
+            self.close_connection(existing)
+            self.status_var.set("Подключение закрыто.")
+            self.refresh_action_states()
+            return
+        if existing is not None:
+            self.close_connection(existing)
+
+        config = self.parse_connection_settings()
+        if config is None:
+            return
+        self.connecting = True
+        self.status_var.set("Подключение к PostgreSQL…")
+        self.refresh_action_states()
+        threading.Thread(
+            target=self.connect_in_background,
+            args=(config,),
+            daemon=True,
+        ).start()
+
+    def connect_in_background(self, config: dict[str, Any]) -> None:
+        try:
+            self.connect(config)
+        except Exception as error:
+            self.emit("connection_error", exception_details(error))
+            return
+        description = (
+            f"{config['user']}@{config['host']}:{config['port']}/"
+            f"{config['database']}"
+        )
+        self.emit("connection_ready", description)
 
     def stop(self) -> None:
         if not self.running:
@@ -998,7 +1296,9 @@ class Application:
             self.execute_snapshot(config)
             return
 
-        connection = None
+        connection = self.get_connection()
+        if not self.connection_is_usable(connection):
+            connection = None
         output = None
         output_file: Path | None = None
         stopped = False
@@ -1025,6 +1325,7 @@ class Application:
                 total_count = int(saved_state.get("total_count", 0))
                 keys_processed = int(saved_state.get("keys_processed", 0))
                 header_written = bool(saved_state.get("header_written", False))
+                blocks_completed = int(saved_state.get("blocks_completed", 0))
                 self.emit(
                     "log",
                     f"Продолжение после курсора {last_cursor}; "
@@ -1038,6 +1339,7 @@ class Application:
                 total_count = 0
                 keys_processed = 0
                 header_written = False
+                blocks_completed = 0
 
             assert output_file is not None
             retries = 0
@@ -1212,6 +1514,7 @@ class Application:
                         f"последний курсор={last_cursor}.",
                     )
 
+                blocks_completed += 1
                 state = {
                     "version": STATE_VERSION,
                     "identity": identity,
@@ -1223,6 +1526,7 @@ class Application:
                     "total_count": total_count,
                     "keys_processed": keys_processed,
                     "header_written": header_written,
+                    "blocks_completed": blocks_completed,
                 }
                 atomic_write_json(PROGRESS_PATH, state)
 
@@ -1238,7 +1542,13 @@ class Application:
                 self.emit("stopped", str(output_file))
                 return
 
+            selected_records = (
+                total_count
+                if source_is_count or actual_mode == "count"
+                else rows_written
+            )
             PROGRESS_PATH.unlink(missing_ok=True)
+            self.emit("log", completion_report(blocks_completed, selected_records))
             self.emit("done", str(output_file))
 
         except Exception as error:
@@ -1251,7 +1561,7 @@ class Application:
         finally:
             if output is not None:
                 output.close()
-            self.close_connection(connection)
+            self.retain_connection(connection)
 
     def execute_custom(
         self,
@@ -1259,7 +1569,9 @@ class Application:
         saved_state: dict[str, Any] | None,
         resume: bool,
     ) -> None:
-        connection = None
+        connection = self.get_connection()
+        if not self.connection_is_usable(connection):
+            connection = None
         output = None
         output_file: Path | None = None
         stopped = False
@@ -1280,6 +1592,7 @@ class Application:
                 chunk_offset = int(saved_state.get("chunk_offset", 0))
                 header_written = bool(saved_state.get("header_written", False))
                 aggregated = bool(saved_state.get("custom_aggregated", False))
+                blocks_completed = int(saved_state.get("blocks_completed", 0))
             else:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 output_file = APP_DIR / f"query_result_{stamp}.txt"
@@ -1289,6 +1602,7 @@ class Application:
                 chunk_offset = 0
                 header_written = False
                 aggregated = False
+                blocks_completed = 0
 
             sql = query
             for name in ("last_key", "start_key", "chunk_size", "end_key", "chunk_offset"):
@@ -1337,6 +1651,7 @@ class Application:
 
                 retries = 0
                 if not rows:
+                    blocks_completed += 1
                     break
                 names = [column.name for column in (description or [])]
                 if "__chunk_key" not in names:
@@ -1385,6 +1700,7 @@ class Application:
                 last_cursor = str(new_cursor)
                 chunk_offset += len(rows)
                 finished = bool(finished_index is not None and rows[-1][finished_index])
+                blocks_completed += 1
                 state = {
                     "version": STATE_VERSION,
                     "identity": identity,
@@ -1396,6 +1712,7 @@ class Application:
                     "chunk_offset": chunk_offset,
                     "header_written": header_written,
                     "custom_aggregated": aggregated,
+                    "blocks_completed": blocks_completed,
                 }
                 atomic_write_json(PROGRESS_PATH, state)
                 self.emit(
@@ -1412,7 +1729,9 @@ class Application:
             if stopped or self.stop_event.is_set():
                 self.emit("stopped", str(output_file))
                 return
+            selected_records = total_count if aggregated else rows_written
             PROGRESS_PATH.unlink(missing_ok=True)
+            self.emit("log", completion_report(blocks_completed, selected_records))
             self.emit("done", str(output_file))
         except Exception as error:
             self.emit(
@@ -1422,10 +1741,12 @@ class Application:
         finally:
             if output is not None:
                 output.close()
-            self.close_connection(connection)
+            self.retain_connection(connection)
 
     def execute_snapshot(self, config: dict[str, Any]) -> None:
-        connection = None
+        connection = self.get_connection()
+        if not self.connection_is_usable(connection):
+            connection = None
         output = None
         output_file: Path | None = None
         stopped = False
@@ -1437,6 +1758,8 @@ class Application:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             output_file = APP_DIR / f"query_result_{stamp}.txt"
             retries = 0
+            rows_written = 0
+            blocks_completed = 0
 
             while not self.stop_event.is_set():
                 try:
@@ -1447,6 +1770,7 @@ class Application:
                     with connection.cursor() as cursor:
                         cursor.execute(query)
                         description = cursor.description
+                        rows_written = 0
                         with output_file.open("w", encoding="utf-8", newline="") as output:
                             writer = csv.writer(output, delimiter="\t", lineterminator="\n")
                             if description:
@@ -1457,9 +1781,11 @@ class Application:
                                     break
                                 for row in rows:
                                     writer.writerow([format_cell(value) for value in row])
+                                rows_written += len(rows)
                                 output.flush()
                             output.flush()
                             os.fsync(output.fileno())
+                    blocks_completed = 1
                     break
                 except Exception as error:
                     if self.stop_event.is_set():
@@ -1483,6 +1809,7 @@ class Application:
             if stopped or self.stop_event.is_set():
                 self.emit("stopped", str(output_file))
                 return
+            self.emit("log", completion_report(blocks_completed, rows_written))
             self.emit("done", str(output_file))
         except Exception as error:
             self.emit(
@@ -1492,7 +1819,7 @@ class Application:
         finally:
             if output is not None:
                 output.close()
-            self.close_connection(connection)
+            self.retain_connection(connection)
 
     def on_close(self) -> None:
         if self.running:
@@ -1511,6 +1838,9 @@ class Application:
                     connection.cancel()
                 except Exception:
                     pass
+        if self.poll_job:
+            self.root.after_cancel(self.poll_job)
+        self.close_connection(self.get_connection())
         self.root.destroy()
 
 
