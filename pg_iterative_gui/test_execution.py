@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pg_iterative_gui as gui
 from query_engine import QueryBuildError, build_chunk_query, choose_strategy
+from sql_editor import sanitize_sql_text
 
 
 class FakeDatabaseError(Exception):
@@ -143,6 +144,60 @@ class QueryBuilderTests(unittest.TestCase):
         self.assertIn("GROUP BY t.id ORDER BY t.id LIMIT %s", chunk.sql)
         self.assertEqual(chunk.parameters, (5,))
 
+    def test_cursor_range_is_inclusive_and_typed_parameters_are_ordered(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test WHERE id > 0",
+            "keyset",
+            "id",
+            "100",
+            5,
+            end_value="200",
+            start_inclusive=True,
+        )
+        self.assertIn("WHERE id > 0 AND id BETWEEN %s AND %s", chunk.sql)
+        self.assertEqual(chunk.parameters, ("100", "200", 6))
+
+    def test_cursor_range_adds_where_when_original_query_has_none(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test ORDER BY id",
+            "keyset",
+            "id",
+            "100",
+            5,
+            end_value="200",
+            start_inclusive=True,
+        )
+        self.assertIn("WHERE id BETWEEN %s AND %s ORDER BY id", chunk.sql)
+        self.assertEqual(chunk.parameters, ("100", "200", 6))
+
+    def test_cursor_end_without_start_adds_where(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test",
+            "keyset",
+            "id",
+            "",
+            5,
+            end_value="200",
+            start_inclusive=True,
+        )
+        self.assertIn("WHERE id <= %s", chunk.sql)
+        self.assertNotIn(" AND id <= %s", chunk.sql)
+        self.assertEqual(chunk.parameters, ("200", 6))
+
+    def test_next_chunk_excludes_previous_cursor_but_keeps_range_end(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test",
+            "keyset",
+            "id",
+            "100",
+            5,
+            end_value="200",
+            start_inclusive=False,
+        )
+        self.assertIn("WHERE id > %s AND id <= %s", chunk.sql)
+        self.assertNotIn("BETWEEN", chunk.sql)
+        self.assertEqual(chunk.parameters, ("100", "200", 6))
+
     def test_auto_chooses_base_key_for_count(self) -> None:
         choice = choose_strategy("SELECT count(*) FROM tran t", "t.id", 100)
         self.assertEqual(choice.strategy, "base_key")
@@ -160,6 +215,29 @@ class QueryBuilderTests(unittest.TestCase):
                 "",
                 5,
             )
+
+
+class EditorAndCursorTests(unittest.TestCase):
+    def test_invisible_characters_and_special_spaces_are_cleaned(self) -> None:
+        self.assertEqual(
+            sanitize_sql_text("SEL\u00adECT\u00a0id\u200b\r\nFROM test"),
+            "SELECT id\nFROM test",
+        )
+
+    def test_number_cursor_validation(self) -> None:
+        normalized, value = gui.parse_cursor_value("123.45", "Number", "Тест")
+        self.assertEqual(normalized, "123.45")
+        self.assertEqual(str(value), "123.45")
+        with self.assertRaises(ValueError):
+            gui.parse_cursor_value("12abc", "Number", "Тест")
+
+    def test_date_cursor_validation_and_normalization(self) -> None:
+        normalized, _value = gui.parse_cursor_value(
+            "24.12.2026 15:30:00", "Date", "Тест"
+        )
+        self.assertEqual(normalized, "2026-12-24 15:30:00")
+        with self.assertRaises(ValueError):
+            gui.parse_cursor_value("24.12.2026", "Date", "Тест")
 
 
 class ExecutionTests(unittest.TestCase):

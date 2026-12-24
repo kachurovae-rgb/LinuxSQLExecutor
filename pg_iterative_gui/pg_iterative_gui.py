@@ -7,16 +7,19 @@ import csv
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import tkinter as tk
 import traceback
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
 from query_engine import QueryBuildError, build_chunk_query, choose_strategy
+from sql_editor import PostgreSqlEditor, sanitize_sql_text
 
 try:
     import psycopg
@@ -49,6 +52,107 @@ CUSTOM_CHUNK — пользовательский шаблон блока
 
 SNAPSHOT — произвольный SQL одним проходом
 Запрос не преобразуется и выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Это сохраняет исходную семантику, но не сокращает работу PostgreSQL. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение. Для строгой устойчивости таких тяжёлых запросов требуется primary, статичная копия или настройка recovery на реплике."""
+
+
+STRATEGY_SHORT = {
+    "KEYSET": "Выгружает строки небольшими частями и запоминает, на какой записи остановился. Подходит для обычных списков и отчётов, где каждую следующую часть можно начать после предыдущей.",
+    "BASE_KEY": "Считает или выгружает объекты, а не их связи. Если одной операции соответствует несколько записей в другой таблице, операция всё равно учитывается только один раз.",
+    "CUSTOM_CHUNK": "Позволяет опытному пользователю самому описать, как разделить сложный запрос на части. Подходит, когда запрос имеет особую логику и автоматический вариант не подходит.",
+    "SNAPSHOT": "Выполняет весь запрос целиком и получает единую картину данных. Подходит для сложных расчётов, но тяжёлый запрос не ускоряется и при обрыве начинается заново.",
+}
+
+STRATEGY_DETAILS = {
+    "KEYSET": """Как работает стратегия
+Утилита берёт небольшое количество записей, запоминает последнее значение курсора и следующую часть начинает строго после него. При ошибке повторяется только незавершённая часть.
+
+Пример для курсора t.id
+Первая часть:
+SELECT t.id
+FROM tran AS t
+WHERE t.kind = 'Cash'
+ORDER BY t.id
+LIMIT 1000;
+
+Следующая часть:
+SELECT t.id
+FROM tran AS t
+WHERE t.kind = 'Cash'
+  AND t.id > 123456789
+ORDER BY t.id
+LIMIT 1000;
+
+Важно
+Курсор должен быть заполнен и однозначно определять порядок. Если на границе части обнаружены одинаковые значения, утилита остановится, чтобы не пропустить строки.""",
+    "BASE_KEY": """Как работает стратегия
+Сначала формируется часть уникальных базовых ключей. Затем учитываются только сами ключи, а не количество совпадений в связанной таблице.
+
+Пример
+Если операция 100 имеет три подходящие записи doer, результат увеличится на 1. Это соответствует подсчёту уникальных t.id.
+
+Упрощённый SQL одной части:
+SELECT t.id
+FROM tran AS t
+JOIN doer AS d ON d.tranid = t.id
+WHERE d.partyid = '55'
+  AND t.id > 123456789
+GROUP BY t.id
+ORDER BY t.id
+LIMIT 1000;
+
+Для исходного COUNT(*) сохраняется количество уникальных ключей. Для исходной выборки сохраняется одна строка на ключ.""",
+    "CUSTOM_CHUNK": """Как работает стратегия
+Пользователь пишет шаблон, который получает границы очередной части и возвращает позицию для продолжения. Это позволяет разбивать сложные запросы, но требует понимания их логики.
+
+Обязательные параметры шаблона
+:last_key — позиция предыдущей части;
+:chunk_size — желаемый размер части.
+
+Необязательные параметры
+:start_key, :end_key, :chunk_offset.
+
+Служебные поля результата
+__chunk_key — позиция для продолжения, обязательна для непустого результата;
+__chunk_count — число для суммирования, если нужен только итог;
+__chunk_finished — признак последней части.
+
+Пустой результат завершает выполнение. Служебные поля не записываются в файл.""",
+    "SNAPSHOT": """Как работает стратегия
+Утилита отправляет исходный SQL без изменений. PostgreSQL выполняет его одним оператором и возвращает результат на одном снапшоте данных.
+
+Когда это нужно
+Для глобальных расчётов, оконных функций, DISTINCT, UNION и других запросов, где разбиение может изменить смысл результата.
+
+Что учесть
+Вся работа выполняется за один проход. При конфликте recovery запрос повторяется с начала. Поля диапазона курсора не применяются, поскольку исходный SQL не изменяется.""",
+}
+
+
+def parse_cursor_value(value: str, kind: str, field_name: str) -> tuple[str, Any]:
+    value = value.strip()
+    if not value:
+        return "", None
+    if kind == "Number":
+        try:
+            parsed = Decimal(value)
+            if not parsed.is_finite():
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            raise ValueError(
+                f"Поле «{field_name}» должно содержать число, например 12345 или 123.45."
+            ) from None
+        return value, parsed
+    if kind == "Date":
+        try:
+            parsed = datetime.strptime(value, "%d.%m.%Y %H:%M:%S")
+            if parsed.strftime("%d.%m.%Y %H:%M:%S") != value:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                f"Поле «{field_name}» должно содержать дату в формате "
+                "ДД.ММ.ГГГГ ЧЧ:ММ:СС, например 24.12.2026 15:30:00."
+            ) from None
+        return parsed.strftime("%Y-%m-%d %H:%M:%S"), parsed
+    return value, value
 
 
 def normalize_sql(text: str) -> str:
@@ -201,6 +305,8 @@ class Application:
         self.mode_var = tk.StringVar(value="Авто")
         self.cursor_var = tk.StringVar(value="t.id")
         self.start_after_var = tk.StringVar()
+        self.end_value_var = tk.StringVar()
+        self.cursor_type_var = tk.StringVar(value="Number")
         self.strategy_description_var = tk.StringVar(
             value="Автоматический анализ SQL и выбор безопасной стратегии."
         )
@@ -304,7 +410,7 @@ class Application:
             ),
             foreground="#444444",
         ).pack(anchor="w", pady=(0, 5))
-        self.sql_text = scrolledtext.ScrolledText(
+        self.sql_text = PostgreSqlEditor(
             sql_frame, height=15, wrap="none", undo=True, font=("TkFixedFont", 10)
         )
         self.sql_text.pack(fill="both", expand=True)
@@ -334,34 +440,56 @@ class Application:
         ttk.Label(parameters, text="Режим:").grid(
             row=1, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
         )
+        mode_controls = ttk.Frame(parameters)
+        mode_controls.grid(row=1, column=1, sticky="w", pady=(10, 0))
         ttk.Combobox(
-            parameters,
+            mode_controls,
             textvariable=self.mode_var,
             values=("Авто", "KEYSET", "BASE_KEY", "CUSTOM_CHUNK", "SNAPSHOT"),
             state="readonly",
             width=12,
-        ).grid(row=1, column=1, sticky="w", pady=(10, 0))
+        ).pack(side="left")
+        ttk.Button(
+            mode_controls, text="?", width=3, command=self.show_strategy_help
+        ).pack(side="left", padx=(5, 0))
         ttk.Label(parameters, text="SQL-курсор (например, t.id):").grid(
             row=1, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
         )
         ttk.Entry(parameters, textvariable=self.cursor_var, width=20).grid(
             row=1, column=3, sticky="w", pady=(10, 0)
         )
-        ttk.Label(parameters, text="Начать после значения:").grid(
+        ttk.Label(parameters, text="Тип курсора:").grid(
             row=1, column=4, sticky="w", padx=(20, 6), pady=(10, 0)
         )
+        ttk.Combobox(
+            parameters,
+            textvariable=self.cursor_type_var,
+            values=("String", "Number", "Date"),
+            state="readonly",
+            width=12,
+        ).grid(row=1, column=5, sticky="w", pady=(10, 0))
+
+        ttk.Label(parameters, text="Начальное значение курсора:").grid(
+            row=2, column=0, sticky="w", padx=(0, 6), pady=(10, 0)
+        )
         ttk.Entry(parameters, textvariable=self.start_after_var, width=20).grid(
-            row=1, column=5, sticky="w", pady=(10, 0)
+            row=2, column=1, sticky="w", pady=(10, 0)
+        )
+        ttk.Label(parameters, text="Конечное значение курсора:").grid(
+            row=2, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
+        )
+        ttk.Entry(parameters, textvariable=self.end_value_var, width=20).grid(
+            row=2, column=3, sticky="w", pady=(10, 0)
+        )
+        ttk.Label(parameters, text="Дата: ДД.ММ.ГГГГ ЧЧ:ММ:СС").grid(
+            row=2, column=4, columnspan=2, sticky="w", padx=(20, 0), pady=(10, 0)
         )
         ttk.Label(
             parameters,
             textvariable=self.strategy_description_var,
-            wraplength=760,
+            wraplength=900,
             foreground="#444444",
-        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(10, 0))
-        ttk.Button(
-            parameters, text="Подробное описание", command=self.show_strategy_help
-        ).grid(row=2, column=5, sticky="e", pady=(10, 0))
+        ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(10, 0))
         self.mode_var.trace_add(
             "write", lambda *_args: self.update_strategy_description()
         )
@@ -403,15 +531,50 @@ class Application:
 
     def show_strategy_help(self) -> None:
         dialog = tk.Toplevel(self.root)
-        dialog.title("Описание стратегий выполнения")
-        dialog.geometry("900x650")
-        dialog.minsize(650, 450)
+        dialog.title("Как выбрать стратегию")
+        dialog.geometry("850x570")
+        dialog.minsize(600, 400)
         dialog.transient(self.root)
         text = scrolledtext.ScrolledText(
-            dialog, wrap="word", font=("TkDefaultFont", 10), padx=12, pady=12
+            dialog, wrap="word", font=("TkDefaultFont", 11), padx=16, pady=14
         )
         text.pack(fill="both", expand=True)
-        text.insert("1.0", STRATEGY_HELP)
+        text.insert(
+            "end",
+            "Обычно достаточно режима «Авто». Ниже — простое описание каждой "
+            "стратегии. Нажмите на её название, чтобы увидеть подробности и пример.\n\n",
+        )
+        for name, description in STRATEGY_SHORT.items():
+            tag = f"strategy_{name}"
+            text.insert("end", name, tag)
+            text.insert("end", "\n" + description + "\n\n")
+            text.tag_configure(
+                tag,
+                foreground="#0057b7",
+                underline=True,
+                font=("TkDefaultFont", 11, "bold"),
+            )
+            text.tag_bind(tag, "<Enter>", lambda _event: text.configure(cursor="hand2"))
+            text.tag_bind(tag, "<Leave>", lambda _event: text.configure(cursor=""))
+            text.tag_bind(
+                tag,
+                "<Button-1>",
+                lambda _event, strategy=name: self.show_strategy_detail(strategy),
+            )
+        text.configure(state="disabled")
+        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).pack(pady=10)
+
+    def show_strategy_detail(self, strategy: str) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"Стратегия {strategy}")
+        dialog.geometry("800x570")
+        dialog.minsize(550, 400)
+        dialog.transient(self.root)
+        text = scrolledtext.ScrolledText(
+            dialog, wrap="word", font=("TkDefaultFont", 10), padx=14, pady=14
+        )
+        text.pack(fill="both", expand=True)
+        text.insert("1.0", STRATEGY_DETAILS[strategy])
         text.configure(state="disabled")
         ttk.Button(dialog, text="Закрыть", command=dialog.destroy).pack(pady=10)
 
@@ -523,6 +686,8 @@ class Application:
             "mode": self.mode_var.get(),
             "cursor": self.cursor_var.get().strip(),
             "start_after": self.start_after_var.get().strip(),
+            "end_key": self.end_value_var.get().strip(),
+            "cursor_type": self.cursor_type_var.get(),
         }
 
     def prepare_progress(
@@ -581,7 +746,7 @@ class Application:
             )
             return
 
-        query = normalize_sql(self.sql_text.get("1.0", "end"))
+        query = normalize_sql(sanitize_sql_text(self.sql_text.get("1.0", "end")))
         host = self.host_var.get().strip()
         database = self.database_var.get().strip()
         user = self.user_var.get().strip()
@@ -605,7 +770,25 @@ class Application:
             return
         chunk_size, delay, max_retries = settings
         cursor_expression = self.cursor_var.get().strip()
-        start_after = self.start_after_var.get().strip()
+        cursor_type = self.cursor_type_var.get()
+        try:
+            start_after, start_comparable = parse_cursor_value(
+                self.start_after_var.get(), cursor_type, "Начальное значение курсора"
+            )
+            end_key, end_comparable = parse_cursor_value(
+                self.end_value_var.get(), cursor_type, "Конечное значение курсора"
+            )
+            if (
+                start_comparable is not None
+                and end_comparable is not None
+                and start_comparable > end_comparable
+            ):
+                raise ValueError(
+                    "Начальное значение курсора не может быть больше конечного."
+                )
+        except ValueError as error:
+            messagebox.showwarning("Проверка диапазона курсора", str(error), parent=self.root)
+            return
         selected_mode = self.mode_var.get()
 
         if selected_mode == "Авто":
@@ -634,18 +817,36 @@ class Application:
         elif strategy != "snapshot":
             try:
                 build_chunk_query(
-                    query, requested_mode, cursor_expression, start_after, chunk_size
+                    query,
+                    requested_mode,
+                    cursor_expression,
+                    start_after,
+                    chunk_size,
+                    end_value=end_key,
+                    start_inclusive=True,
                 )
             except QueryBuildError as error:
                 messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
                 return
         else:
-            warning = (
-                "Внимание! Запрос будет выполнен одним проходом.\n\n"
-                + strategy_reason
-                + "\n\nCHUNK_SIZE не сократит работу PostgreSQL. При ошибке 40001 "
-                "весь запрос начнётся заново. Продолжить?"
-            )
+            if re.search(r"(?is)\bcount\s*\(\s*\*\s*\)", query):
+                warning = (
+                    'Автоматическое разбиение запроса для COUNT(*) небезопасно и не '
+                    'поддерживается. Значение параметра "Записей на блок" не будет '
+                    "учитываться при выполнении запроса.\n\nПродолжить?"
+                )
+            else:
+                warning = (
+                    "Внимание! Запрос будет выполнен одним проходом.\n\n"
+                    + strategy_reason
+                    + "\n\nCHUNK_SIZE не сократит работу PostgreSQL. При ошибке 40001 "
+                    "весь запрос начнётся заново. Продолжить?"
+                )
+            if start_after or end_key:
+                warning += (
+                    "\n\nПоля диапазона курсора в режиме SNAPSHOT не применяются: "
+                    "исходный SQL не изменяется."
+                )
             if not messagebox.askokcancel(
                 "Внимание! Запрос будет выполнен одним проходом.",
                 warning,
@@ -674,7 +875,9 @@ class Application:
             "strategy": strategy,
             "strategy_reason": strategy_reason,
             "cursor_expression": cursor_expression,
+            "cursor_type": cursor_type,
             "start_after": start_after,
+            "end_key": end_key,
         }
 
         self.log(f"Стратегия {strategy.upper()}: {strategy_reason}")
@@ -808,6 +1011,7 @@ class Application:
             max_retries = config["max_retries"]
             requested_mode = config["requested_mode"]
             cursor_expression = config["cursor_expression"]
+            initial_start = config["start_after"] or None
 
             if resume and saved_state is not None:
                 if saved_state.get("version") != STATE_VERSION:
@@ -829,7 +1033,7 @@ class Application:
             else:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 output_file = APP_DIR / f"query_result_{stamp}.txt"
-                last_cursor = config["start_after"] or None
+                last_cursor = None
                 rows_written = 0
                 total_count = 0
                 keys_processed = 0
@@ -847,12 +1051,18 @@ class Application:
             writer = None
 
             while not self.stop_event.is_set():
+                is_initial_block = last_cursor is None
+                boundary = (
+                    (initial_start or "") if is_initial_block else str(last_cursor)
+                )
                 chunk = build_chunk_query(
                     query,
                     requested_mode,
                     cursor_expression,
-                    "" if last_cursor is None else str(last_cursor),
+                    boundary,
                     chunk_size,
+                    end_value=config.get("end_key", ""),
+                    start_inclusive=is_initial_block and bool(boundary),
                 )
                 if actual_mode is None:
                     actual_mode = chunk.mode
@@ -878,7 +1088,11 @@ class Application:
                     connection = self.connect(config)
                     self.emit("log", "Подключение установлено.")
 
-                cursor_label = "начало" if last_cursor is None else str(last_cursor)
+                cursor_label = (
+                    (initial_start or "начало")
+                    if last_cursor is None
+                    else str(last_cursor)
+                )
                 self.emit(
                     "status",
                     f"{actual_mode.upper()}: блок после курсора {cursor_label}…",
@@ -1069,7 +1283,7 @@ class Application:
             else:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 output_file = APP_DIR / f"query_result_{stamp}.txt"
-                last_cursor = config["start_after"] or None
+                last_cursor = None
                 total_count = 0
                 rows_written = 0
                 chunk_offset = 0
@@ -1077,7 +1291,7 @@ class Application:
                 aggregated = False
 
             sql = query
-            for name in ("last_key", "chunk_size", "end_key", "chunk_offset"):
+            for name in ("last_key", "start_key", "chunk_size", "end_key", "chunk_offset"):
                 sql = sql.replace(f":{name}", f"%({name})s")
 
             retries = 0
@@ -1088,8 +1302,9 @@ class Application:
                     connection = self.connect(config)
                 parameters = {
                     "last_key": last_cursor,
+                    "start_key": config.get("start_after") or None,
                     "chunk_size": chunk_size,
-                    "end_key": None,
+                    "end_key": config.get("end_key") or None,
                     "chunk_offset": chunk_offset,
                 }
                 self.emit(

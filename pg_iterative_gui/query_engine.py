@@ -168,6 +168,8 @@ def build_chunk_query(
     cursor: str,
     start_after: str,
     chunk_size: int,
+    end_value: str = "",
+    start_inclusive: bool = False,
 ) -> ChunkQuery:
     """Inject cursor filtering before LIMIT, avoiding a LIMIT around the whole query."""
     cursor = _validate_cursor(cursor)
@@ -225,17 +227,28 @@ def build_chunk_query(
         )
 
     parameters: list[Any] = []
-    if start_after.strip():
-        condition = f"{cursor} > %s"
-        has_where = any(
-            word.value == "WHERE" and from_word.start <= word.start < core_end
-            for word in words
-        )
-        if has_where:
-            from_and_where += " AND " + condition
-        else:
-            from_and_where += " WHERE " + condition
-        parameters.append(start_after.strip())
+    start = start_after.strip()
+    end = end_value.strip()
+    has_where = any(
+        word.value == "WHERE" and from_word.start <= word.start < core_end
+        for word in words
+    )
+
+    clauses: list[str] = []
+    if start and end and start_inclusive:
+        clauses.append(f"{cursor} BETWEEN %s AND %s")
+        parameters.extend((start, end))
+    else:
+        if start:
+            operator = ">=" if start_inclusive else ">"
+            clauses.append(f"{cursor} {operator} %s")
+            parameters.append(start)
+        if end:
+            clauses.append(f"{cursor} <= %s")
+            parameters.append(end)
+
+    if clauses:
+        from_and_where += (" AND " if has_where else " WHERE ") + " AND ".join(clauses)
 
     prefix = query[: select_word.end]
     # SELECT fetches one lookahead row to detect a non-unique cursor at the
