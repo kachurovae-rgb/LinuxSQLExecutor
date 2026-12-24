@@ -293,6 +293,22 @@ class QueryBuilderTests(unittest.TestCase):
         self.assertIn("-- trailing comment\nWHERE id >= %s", chunk.sql)
         self.assertEqual(chunk.parameters[0], Decimal("10"))
 
+    def test_count_star_snapshot_warning_explains_index_requirement(self) -> None:
+        warning = gui.build_snapshot_warning(
+            "select count(*) from tran",
+            "Причина выбора SNAPSHOT.",
+            False,
+        )
+        self.assertEqual(
+            warning,
+            "Автоматическое разбитие запроса COUNT(*) без использования "
+            "SQL-индекса небезопасно и не поддерживается. В этом случае параметр "
+            "количества записей на блок не используется.\n"
+            "Для разбивки запроса COUNT(*) на блоки используйте SQL-индекс для "
+            "текущей таблицы. Например, tran.id для таблицы tran.\n\n"
+            "Продолжить?",
+        )
+
     def test_snapshot_warning_order_and_wording(self) -> None:
         warning = gui.build_snapshot_warning(
             "SELECT count(t.regtime) FROM tran t",
@@ -408,6 +424,10 @@ class GuiTests(unittest.TestCase):
                 self.root.after_cancel(self.app.poll_job)
             self.app.close_connection(self.app.get_connection())
             self.root.destroy()
+
+    def test_sql_and_cursor_fields_are_empty_on_startup(self) -> None:
+        self.assertEqual(self.app.sql_text.get("1.0", "end-1c"), "")
+        self.assertEqual(self.app.cursor_var.get(), "")
 
     def test_connection_indicator_collapse_and_parameter_hold(self) -> None:
         app = self.app
