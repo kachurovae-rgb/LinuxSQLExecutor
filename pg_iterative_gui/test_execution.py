@@ -8,12 +8,19 @@ import queue
 import tempfile
 import threading
 import unittest
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pg_iterative_gui as gui
-from query_engine import QueryBuildError, build_chunk_query, choose_strategy
+from query_engine import (
+    QueryBuildError,
+    build_chunk_query,
+    build_snapshot_query,
+    choose_strategy,
+)
 from sql_editor import sanitize_sql_text
 
 
@@ -37,6 +44,8 @@ class FakeCursor:
         return None
 
     def execute(self, _query: str, parameters: tuple = ()) -> None:
+        self.connection.last_query = _query
+        self.connection.last_parameters = parameters
         if self.connection.mode == "custom":
             start = int(parameters["last_key"] or -1)
             limit = parameters["chunk_size"]
@@ -154,7 +163,8 @@ class QueryBuilderTests(unittest.TestCase):
             end_value="200",
             start_inclusive=True,
         )
-        self.assertIn("WHERE id > 0 AND id BETWEEN %s AND %s", chunk.sql)
+        normalized_sql = " ".join(chunk.sql.split())
+        self.assertIn("WHERE id > 0 AND id BETWEEN %s AND %s", normalized_sql)
         self.assertEqual(chunk.parameters, ("100", "200", 6))
 
     def test_cursor_range_adds_where_when_original_query_has_none(self) -> None:
@@ -205,6 +215,83 @@ class QueryBuilderTests(unittest.TestCase):
     def test_auto_falls_back_to_snapshot_for_with(self) -> None:
         choice = choose_strategy("WITH q AS (SELECT 1) SELECT * FROM q", "id", 100)
         self.assertEqual(choice.strategy, "snapshot")
+
+    def test_count_column_warning_does_not_blame_group_by(self) -> None:
+        choice = choose_strategy(
+            "SELECT count(t.regtime) FROM tran_2026_12_24 t",
+            "t.regtime",
+            100,
+        )
+        self.assertEqual(choice.strategy, "snapshot")
+        self.assertIn("COUNT(column)", choice.reason)
+        self.assertNotIn("GROUP BY", choice.reason)
+
+    def test_snapshot_applies_date_range_after_trailing_comment(self) -> None:
+        query = (
+            "select count(t.regtime) from tran_2026_12_24 t\n"
+            "--where t.regtime > 'old'\n"
+            "--and t.regtime < 'old'"
+        )
+        bounded = build_snapshot_query(
+            query,
+            "t.regtime",
+            "2026-12-24 10:00:00",
+            "2026-12-24 10:00:05",
+            cursor_type="Date",
+        )
+        self.assertIn("--and t.regtime < 'old'\nWHERE", bounded.sql)
+        self.assertIn("t.regtime BETWEEN %s AND %s", bounded.sql)
+        self.assertEqual(
+            bounded.parameters,
+            (datetime(2026, 12, 24, 10, 0, 0), datetime(2026, 12, 24, 10, 0, 5)),
+        )
+
+    def test_snapshot_range_uses_and_and_precedes_group_by(self) -> None:
+        bounded = build_snapshot_query(
+            "SELECT kind, count(*) FROM test WHERE id > 0 GROUP BY kind ORDER BY kind",
+            "id",
+            "10",
+            "20",
+            cursor_type="Number",
+        )
+        self.assertIn("WHERE id > 0\nAND id BETWEEN %s AND %s\nGROUP BY kind", bounded.sql)
+        self.assertEqual(bounded.parameters, (Decimal("10"), Decimal("20")))
+
+    def test_snapshot_rejects_ambiguous_union_range(self) -> None:
+        with self.assertRaises(QueryBuildError):
+            build_snapshot_query(
+                "SELECT id FROM a UNION ALL SELECT id FROM b",
+                "id",
+                "10",
+                "20",
+                cursor_type="Number",
+            )
+
+    def test_keyset_number_range_uses_decimal_parameters(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test",
+            "keyset",
+            "id",
+            "10",
+            5,
+            end_value="20",
+            start_inclusive=True,
+            cursor_type="Number",
+        )
+        self.assertEqual(chunk.parameters, (Decimal("10"), Decimal("20"), 6))
+
+    def test_keyset_range_after_comment_is_not_commented_out(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test\n-- trailing comment",
+            "keyset",
+            "id",
+            "10",
+            5,
+            start_inclusive=True,
+            cursor_type="Number",
+        )
+        self.assertIn("-- trailing comment\nWHERE id >= %s", chunk.sql)
+        self.assertEqual(chunk.parameters[0], Decimal("10"))
 
     def test_custom_chunk_help_contains_complete_template(self) -> None:
         details = gui.STRATEGY_DETAILS["CUSTOM_CHUNK"]
@@ -571,6 +658,24 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(
             "Выполнение завершено. Выполнено блоков: 1. Отобрано записей: 3",
             logs,
+        )
+
+    def test_snapshot_execution_passes_typed_date_range(self) -> None:
+        connection = FakeConnection(source=[1, 2, 3], mode="snapshot")
+        app = self.make_app(connection)
+        config = self.config("snapshot")
+        config["cursor_expression"] = "regtime"
+        config["cursor_type"] = "Date"
+        config["start_after"] = "2026-12-24 10:00:00"
+        config["end_key"] = "2026-12-24 10:00:05"
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        self.assertIn("regtime BETWEEN %s AND %s", connection.last_query)
+        self.assertEqual(
+            connection.last_parameters,
+            (datetime(2026, 12, 24, 10, 0, 0), datetime(2026, 12, 24, 10, 0, 5)),
         )
 
     def test_nonunique_cursor_boundary_is_rejected_without_progress(self) -> None:

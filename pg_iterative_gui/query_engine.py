@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -124,6 +126,28 @@ def _validate_cursor(cursor: str) -> str:
     return cursor
 
 
+def cursor_parameter(value: Any, cursor_type: str) -> Any:
+    """Return a native psycopg parameter instead of forcing every value to text."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        if cursor_type == "Number":
+            parsed = Decimal(text)
+            if not parsed.is_finite():
+                raise InvalidOperation
+            return parsed
+        if cursor_type == "Date":
+            return datetime.fromisoformat(text)
+    except (ValueError, InvalidOperation) as error:
+        raise QueryBuildError(
+            f"Значение курсора {text!r} не соответствует типу {cursor_type}."
+        ) from error
+    return text
+
+
 def _validate_simple_clauses(words: list[Word], select_list: str) -> int | None:
     forbidden = {
         "GROUP": "GROUP BY",
@@ -170,6 +194,7 @@ def build_chunk_query(
     chunk_size: int,
     end_value: str = "",
     start_inclusive: bool = False,
+    cursor_type: str = "String",
 ) -> ChunkQuery:
     """Inject cursor filtering before LIMIT, avoiding a LIMIT around the whole query."""
     cursor = _validate_cursor(cursor)
@@ -222,8 +247,9 @@ def build_chunk_query(
         select_list,
     ):
         raise QueryBuildError(
-            "Агрегатные выборки не поддерживаются. Для COUNT(*) используйте "
-            "запрос SELECT count(*) FROM ..., без GROUP BY."
+            "В списке SELECT используется агрегатная функция. Автоматически "
+            "разбивается только одиночный COUNT(*); COUNT(column), SUM, AVG и "
+            "другие агрегаты требуют SNAPSHOT или CUSTOM_CHUNK."
         )
 
     parameters: list[Any] = []
@@ -237,18 +263,20 @@ def build_chunk_query(
     clauses: list[str] = []
     if start and end and start_inclusive:
         clauses.append(f"{cursor} BETWEEN %s AND %s")
-        parameters.extend((start, end))
+        parameters.extend(
+            (cursor_parameter(start, cursor_type), cursor_parameter(end, cursor_type))
+        )
     else:
         if start:
             operator = ">=" if start_inclusive else ">"
             clauses.append(f"{cursor} {operator} %s")
-            parameters.append(start)
+            parameters.append(cursor_parameter(start, cursor_type))
         if end:
             clauses.append(f"{cursor} <= %s")
-            parameters.append(end)
+            parameters.append(cursor_parameter(end, cursor_type))
 
     if clauses:
-        from_and_where += (" AND " if has_where else " WHERE ") + " AND ".join(clauses)
+        from_and_where += "\n" + ("AND " if has_where else "WHERE ") + " AND ".join(clauses)
 
     prefix = query[: select_word.end]
     # SELECT fetches one lookahead row to detect a non-unique cursor at the
@@ -278,6 +306,97 @@ def build_chunk_query(
         mode=mode,
         source_is_count=is_count,
     )
+
+
+@dataclass(frozen=True)
+class SnapshotQuery:
+    sql: str
+    parameters: tuple[Any, ...]
+
+
+def build_snapshot_query(
+    user_query: str,
+    cursor: str,
+    start_value: str,
+    end_value: str,
+    cursor_type: str = "String",
+) -> SnapshotQuery:
+    """Add explicit bounds to the main SELECT without splitting its snapshot."""
+    query = user_query.strip()
+    if query.endswith(";"):
+        query = query[:-1].rstrip()
+    start = start_value.strip()
+    end = end_value.strip()
+    if not start and not end:
+        return SnapshotQuery(query, ())
+
+    cursor = _validate_cursor(cursor)
+    words = top_level_words(query)
+    if not words:
+        raise QueryBuildError("Пустой SQL-запрос.")
+    if words[0].value == "SELECT":
+        select_word = words[0]
+    elif words[0].value == "WITH":
+        try:
+            select_word = next(word for word in words[1:] if word.value == "SELECT")
+        except StopIteration as error:
+            raise QueryBuildError("После WITH не найден основной SELECT.") from error
+    else:
+        raise QueryBuildError(
+            "Диапазон курсора в SNAPSHOT можно добавить только к SELECT или WITH...SELECT."
+        )
+
+    main_words = [word for word in words if word.start >= select_word.end]
+    try:
+        from_word = next(word for word in main_words if word.value == "FROM")
+    except StopIteration as error:
+        raise QueryBuildError(
+            "Для автоматического диапазона в основном SELECT должен быть FROM."
+        ) from error
+
+    if any(word.value in ("UNION", "INTERSECT", "EXCEPT") for word in main_words):
+        raise QueryBuildError(
+            "Диапазон нельзя однозначно добавить к UNION/INTERSECT/EXCEPT. "
+            "Внесите границы в каждую часть запроса вручную или используйте CUSTOM_CHUNK."
+        )
+
+    clause_positions = [
+        word.start
+        for word in main_words
+        if word.value in ("GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR")
+    ]
+    insert_at = min(clause_positions) if clause_positions else len(query)
+    has_where = any(
+        word.value == "WHERE" and word.start > from_word.start
+        for word in main_words
+    )
+
+    clauses: list[str] = []
+    parameters: list[Any] = []
+    if start and end:
+        clauses.append(f"{cursor} BETWEEN %s AND %s")
+        parameters.extend(
+            (cursor_parameter(start, cursor_type), cursor_parameter(end, cursor_type))
+        )
+    else:
+        if start:
+            clauses.append(f"{cursor} >= %s")
+            parameters.append(cursor_parameter(start, cursor_type))
+        if end:
+            clauses.append(f"{cursor} <= %s")
+            parameters.append(cursor_parameter(end, cursor_type))
+
+    before = query[:insert_at].rstrip()
+    after = query[insert_at:].lstrip()
+    sql = (
+        before
+        + "\n"
+        + ("AND " if has_where else "WHERE ")
+        + " AND ".join(clauses)
+    )
+    if after:
+        sql += "\n" + after
+    return SnapshotQuery(sql, tuple(parameters))
 
 
 @dataclass(frozen=True)

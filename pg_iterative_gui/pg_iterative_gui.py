@@ -18,7 +18,13 @@ from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
-from query_engine import QueryBuildError, build_chunk_query, choose_strategy
+from query_engine import (
+    QueryBuildError,
+    build_chunk_query,
+    build_snapshot_query,
+    choose_strategy,
+    cursor_parameter,
+)
 from sql_editor import PostgreSqlEditor, sanitize_sql_text
 
 try:
@@ -51,7 +57,7 @@ CUSTOM_CHUNK — пользовательский шаблон блока
 Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Служебные поля в выгрузку не попадают. Корректность семантики разбиения обеспечивает автор шаблона.
 
 SNAPSHOT — произвольный SQL одним проходом
-Запрос не преобразуется и выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Это сохраняет исходную семантику, но не сокращает работу PostgreSQL. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение. Для строгой устойчивости таких тяжёлых запросов требуется primary, статичная копия или настройка recovery на реплике."""
+Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Если заданы границы курсора, они добавляются в основной SELECT перед GROUP BY или ORDER BY; для UNION/INTERSECT/EXCEPT их нужно внести вручную. Разбиения на блоки нет, поэтому работа PostgreSQL не сокращается. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение."""
 
 
 STRATEGY_SHORT = {
@@ -136,13 +142,16 @@ __chunk_finished — необязательное логическое поле;
 Важно
 Утилита подставляет значения и сохраняет позицию, но не может проверить смысл пользовательского разбиения. Убедитесь, что каждая запись обрабатывается ровно один раз. Служебные поля __chunk_key, __chunk_count и __chunk_finished в выгрузку не попадают.""", 
     "SNAPSHOT": """Как работает стратегия
-Утилита отправляет исходный SQL без изменений. PostgreSQL выполняет его одним оператором и возвращает результат на одном снапшоте данных.
+PostgreSQL выполняет запрос одним оператором и возвращает результат на одном снапшоте данных. Записей на блок здесь не ограничивает работу сервера: разбиения нет.
 
-Когда это нужно
-Для глобальных расчётов, оконных функций, DISTINCT, UNION и других запросов, где разбиение может изменить смысл результата.
+Диапазон курсора
+Если задана начальная или конечная граница, утилита добавляет условие в основной SELECT. При существующем WHERE используется AND. Условие вставляется перед GROUP BY, HAVING, ORDER BY, LIMIT и другими завершающими конструкциями. Для UNION, INTERSECT и EXCEPT автоматическая вставка отклоняется: границы необходимо указать в каждой части вручную.
+
+Типы значений
+String передаётся как текст, Number — как число, Date — как значение даты и времени PostgreSQL. Формат ввода даты: ДД.ММ.ГГГГ ЧЧ:ММ:СС. Время не отбрасывается.
 
 Что учесть
-Вся работа выполняется за один проход. При конфликте recovery запрос повторяется с начала. Поля диапазона курсора не применяются, поскольку исходный SQL не изменяется.""",
+Вся работа выполняется за один проход. При конфликте recovery запрос повторяется с начала с новым снапшотом.""", 
 }
 
 
@@ -1044,11 +1053,25 @@ class Application:
                     chunk_size,
                     end_value=end_key,
                     start_inclusive=True,
+                    cursor_type=cursor_type,
                 )
             except QueryBuildError as error:
                 messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
                 return
         else:
+            try:
+                build_snapshot_query(
+                    query,
+                    cursor_expression,
+                    start_after,
+                    end_key,
+                    cursor_type=cursor_type,
+                )
+            except QueryBuildError as error:
+                messagebox.showwarning(
+                    "Диапазон курсора в SNAPSHOT", str(error), parent=self.root
+                )
+                return
             if re.search(r"(?is)\bcount\s*\(\s*\*\s*\)", query):
                 warning = (
                     'Автоматическое разбиение запроса для COUNT(*) небезопасно и не '
@@ -1064,8 +1087,8 @@ class Application:
                 )
             if start_after or end_key:
                 warning += (
-                    "\n\nПоля диапазона курсора в режиме SNAPSHOT не применяются: "
-                    "исходный SQL не изменяется."
+                    "\n\nЗаданный диапазон курсора будет добавлен в основной SELECT "
+                    "и применён при выполнении."
                 )
             if not messagebox.askokcancel(
                 "Внимание! Запрос будет выполнен одним проходом.",
@@ -1365,6 +1388,7 @@ class Application:
                     chunk_size,
                     end_value=config.get("end_key", ""),
                     start_inclusive=is_initial_block and bool(boundary),
+                    cursor_type=config.get("cursor_type", "String"),
                 )
                 if actual_mode is None:
                     actual_mode = chunk.mode
@@ -1581,6 +1605,7 @@ class Application:
             chunk_size = config["chunk_size"]
             delay = config["delay"]
             max_retries = config["max_retries"]
+            cursor_type = config.get("cursor_type", "String")
 
             if resume and saved_state is not None:
                 if saved_state.get("version") != STATE_VERSION:
@@ -1615,10 +1640,10 @@ class Application:
                     self.emit("status", "Подключение к PostgreSQL…")
                     connection = self.connect(config)
                 parameters = {
-                    "last_key": last_cursor,
-                    "start_key": config.get("start_after") or None,
+                    "last_key": cursor_parameter(last_cursor, cursor_type),
+                    "start_key": cursor_parameter(config.get("start_after"), cursor_type),
                     "chunk_size": chunk_size,
-                    "end_key": config.get("end_key") or None,
+                    "end_key": cursor_parameter(config.get("end_key"), cursor_type),
                     "chunk_offset": chunk_offset,
                 }
                 self.emit(
@@ -1752,6 +1777,15 @@ class Application:
         stopped = False
         try:
             query = config["identity"]["sql"]
+            bounded_query = build_snapshot_query(
+                query,
+                config.get("cursor_expression", ""),
+                config.get("start_after", ""),
+                config.get("end_key", ""),
+                cursor_type=config.get("cursor_type", "String"),
+            )
+            query = bounded_query.sql
+            query_parameters = bounded_query.parameters
             chunk_size = config["chunk_size"]
             delay = config["delay"]
             max_retries = config["max_retries"]
@@ -1768,7 +1802,7 @@ class Application:
                         connection = self.connect(config)
                     self.emit("status", "SNAPSHOT: выполнение всего запроса одним проходом…")
                     with connection.cursor() as cursor:
-                        cursor.execute(query)
+                        cursor.execute(query, query_parameters)
                         description = cursor.description
                         rows_written = 0
                         with output_file.open("w", encoding="utf-8", newline="") as output:
