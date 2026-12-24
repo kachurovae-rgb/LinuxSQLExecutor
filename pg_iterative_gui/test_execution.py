@@ -293,6 +293,20 @@ class QueryBuilderTests(unittest.TestCase):
         self.assertIn("-- trailing comment\nWHERE id >= %s", chunk.sql)
         self.assertEqual(chunk.parameters[0], Decimal("10"))
 
+    def test_snapshot_warning_order_and_wording(self) -> None:
+        warning = gui.build_snapshot_warning(
+            "SELECT count(t.regtime) FROM tran t",
+            "Причина выбора SNAPSHOT.",
+            True,
+        )
+        self.assertNotIn("CHUNK_SIZE", warning)
+        range_position = warning.index("Заданный диапазон курсора")
+        block_position = warning.index("Количество записей на блок")
+        continue_position = warning.index("Продолжить?")
+        self.assertLess(range_position, block_position)
+        self.assertLess(block_position, continue_position)
+        self.assertTrue(warning.endswith("\n\nПродолжить?"))
+
     def test_custom_chunk_help_contains_complete_template(self) -> None:
         details = gui.STRATEGY_DETAILS["CUSTOM_CHUNK"]
         self.assertIn("t.id AS __chunk_key", details)
@@ -422,17 +436,35 @@ class GuiTests(unittest.TestCase):
     def test_date_placeholder_is_not_a_cursor_value(self) -> None:
         app = self.app
         app.cursor_type_var.set("Date")
-        self.assertTrue(app.start_entry.placeholder_visible)
-        self.assertTrue(app.end_entry.placeholder_visible)
-        self.assertEqual(app.start_entry.get_value(), "")
-        self.assertEqual(str(app.start_entry.cget("foreground")), "#888888")
+        for entry in (app.start_entry, app.end_entry):
+            self.assertTrue(entry.placeholder_visible)
+            self.assertEqual(entry.get(), "dd.mm.yyyy hh24:mi:ss")
+            self.assertEqual(entry.get_value(), "")
+            self.assertEqual(str(entry.cget("foreground")), "#888888")
+            self.assertEqual(int(entry.cget("width")), 24)
 
         app.start_entry._on_focus_in()
-        app.start_entry.insert(0, "24.12.2026 15:30:00")
+        self.assertEqual(app.start_entry.get(), "__.__.____ __:__:__")
+        app.start_entry._insert_text("24122026153000")
         self.assertEqual(app.start_entry.get_value(), "24.12.2026 15:30:00")
+
+        app.end_entry._on_focus_in()
+        self.assertEqual(app.end_entry.get(), "__.__.____ __:__:__")
+        app.end_entry._insert_text("01012026")
+        self.assertEqual(app.end_entry.get_value(), "01.01.2026 __:__:__")
+        letter = SimpleNamespace(keysym="a", char="a", state=0)
+        self.assertEqual(app.end_entry._on_key(letter), "break")
+        self.assertEqual(app.end_entry.get_value(), "01.01.2026 __:__:__")
+        backspace = SimpleNamespace(keysym="BackSpace", char="", state=0)
+        self.assertEqual(app.end_entry._on_key(backspace), "break")
+        self.assertEqual(app.end_entry.get_value(), "01.01.202_ __:__:__")
+
         app.cursor_type_var.set("Number")
-        self.assertFalse(app.end_entry.placeholder_visible)
-        self.assertEqual(app.end_entry.get_value(), "")
+        for entry in (app.start_entry, app.end_entry):
+            self.assertFalse(entry.placeholder_visible)
+            self.assertIsNone(entry._paste_clipboard())
+            self.assertIsNone(entry._paste_primary())
+            self.assertIsNone(entry._cut_selection())
 
     def test_help_close_button_has_reserved_visible_space(self) -> None:
         self.app.show_strategy_help()
@@ -576,6 +608,44 @@ class ExecutionTests(unittest.TestCase):
             ["id", "0", "1", "2", "3", "4"],
         )
         self.assertFalse(self.progress.exists())
+
+    def test_reconnect_conflict_is_retried_without_changing_cursor(self) -> None:
+        initial = FakeConnection(failure=(1, "40001"), source=[0, 1, 2, 3, 4])
+        healthy = FakeConnection(source=[0, 1, 2, 3, 4])
+        app = self.make_app(initial)
+        app.set_connection(initial)
+        connect_attempts = 0
+
+        def flaky_connect(_config: dict) -> FakeConnection:
+            nonlocal connect_attempts
+            connect_attempts += 1
+            if connect_attempts == 1:
+                raise FakeDatabaseError(
+                    "connection failed: FATAL: canceling statement due to conflict with recovery",
+                    "",
+                )
+            app.set_connection(healthy)
+            return healthy
+
+        app.connect = flaky_connect  # type: ignore[method-assign]
+        config = self.config()
+        config["max_retries"] = 3
+        with patch.object(gui, "APP_DIR", self.directory), patch.object(
+            gui, "PROGRESS_PATH", self.progress
+        ):
+            app.execute_query(config, None, False)
+        events = []
+        while not app.events.empty():
+            events.append(app.events.get())
+        self.assertIn("done", [name for name, _payload in events])
+        self.assertEqual(connect_attempts, 2)
+        files = list(self.directory.glob("query_result_*.txt"))
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["id", "0", "1", "2", "3", "4"],
+        )
+        logs = [str(payload) for name, payload in events if name == "log"]
+        self.assertTrue(any("попытка 2/3" in message for message in logs), logs)
 
     def test_saved_checkpoint_resumes_without_duplicates(self) -> None:
         events, files = self.run_query(FakeConnection(failure=(1, "42703")))

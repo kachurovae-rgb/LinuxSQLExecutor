@@ -218,6 +218,41 @@ def completion_report(blocks_completed: int, selected_records: int) -> str:
     )
 
 
+def is_recovery_conflict(error: BaseException) -> bool:
+    if getattr(error, "sqlstate", None) == "40001":
+        return True
+    message = str(error).lower()
+    return "conflict with recovery" in message or "recovery conflict" in message
+
+
+def build_snapshot_warning(
+    query: str, strategy_reason: str, has_range: bool
+) -> str:
+    is_count_star = bool(re.search(r"(?is)\bcount\s*\(\s*\*\s*\)", query))
+    if is_count_star:
+        warning = (
+            'Автоматическое разбиение запроса для COUNT(*) небезопасно и не '
+            'поддерживается. Значение параметра "Записей на блок" не будет '
+            "учитываться при выполнении запроса."
+        )
+    else:
+        warning = (
+            "Внимание! Запрос будет выполнен одним проходом.\n\n"
+            + strategy_reason
+        )
+    if has_range:
+        warning += (
+            "\n\nЗаданный диапазон курсора будет добавлен в основной SELECT "
+            "и применён при выполнении."
+        )
+    if not is_count_star:
+        warning += (
+            "\n\nКоличество записей на блок не сократит работу PostgreSQL. "
+            "При ошибке 40001 весь запрос начнётся заново."
+        )
+    return warning + "\n\nПродолжить?"
+
+
 def load_profiles() -> dict[str, dict[str, Any]]:
     if not PROFILES_PATH.exists():
         return {}
@@ -303,7 +338,10 @@ class SqlErrorDialog(tk.Toplevel):
 
 
 class PlaceholderEntry(ttk.Entry):
-    """Entry with an optional grey placeholder that never becomes its value."""
+    """Masked dd.mm.yyyy hh24:mi:ss entry; only digit positions are editable."""
+
+    TEMPLATE = "__.__.____ __:__:__"
+    DIGIT_POSITIONS = (0, 1, 3, 4, 6, 7, 8, 9, 11, 12, 14, 15, 17, 18)
 
     def __init__(self, *args: Any, placeholder: str = "", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -311,38 +349,198 @@ class PlaceholderEntry(ttk.Entry):
         self.placeholder_enabled = False
         self.placeholder_visible = False
         self.normal_foreground = str(self.cget("foreground")) or "#000000"
+        self._chars = list(self.TEMPLATE)
         self.bind("<FocusIn>", self._on_focus_in)
         self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<KeyPress>", self._on_key)
+        self.bind("<<Paste>>", self._paste_clipboard)
+        self.bind("<<PasteSelection>>", self._paste_primary)
+        self.bind("<<Cut>>", self._cut_selection)
+
+    def _write(self, value: str, grey: bool = False) -> None:
+        self.delete(0, "end")
+        self.insert(0, value)
+        self.configure(foreground="#888888" if grey else self.normal_foreground)
+
+    def _has_digits(self) -> bool:
+        return any(self._chars[position] != "_" for position in self.DIGIT_POSITIONS)
+
+    def _load_digits(self, value: str) -> None:
+        self._chars = list(self.TEMPLATE)
+        digits = [char for char in value if char in "0123456789"]
+        for position, digit in zip(self.DIGIT_POSITIONS, digits):
+            self._chars[position] = digit
 
     def set_placeholder_enabled(self, enabled: bool) -> None:
+        current = "" if self.placeholder_visible else self.get()
         self.placeholder_enabled = enabled
-        if not enabled:
-            self.hide_placeholder()
-        elif not self.get() and self.focus_get() != self:
-            self.show_placeholder()
+        if enabled:
+            self._load_digits(current)
+            if self._has_digits():
+                self._render()
+            else:
+                self.show_placeholder()
+        else:
+            self.placeholder_visible = False
+            self._write(current)
 
     def show_placeholder(self) -> None:
-        if not self.placeholder_enabled or self.placeholder_visible or self.get():
+        if not self.placeholder_enabled:
             return
+        self._chars = list(self.TEMPLATE)
         self.placeholder_visible = True
-        self.insert(0, self.placeholder)
-        self.configure(foreground="#888888")
+        self._write(self.placeholder, grey=True)
 
     def hide_placeholder(self) -> None:
-        if not self.placeholder_visible:
-            return
-        self.delete(0, "end")
+        if self.placeholder_visible:
+            self._write("")
         self.placeholder_visible = False
         self.configure(foreground=self.normal_foreground)
 
+    def _activate_template(self) -> None:
+        if self.placeholder_visible:
+            self.placeholder_visible = False
+            self._render()
+            self.icursor(self.DIGIT_POSITIONS[0])
+
+    def _render(self) -> None:
+        self.placeholder_visible = False
+        self._write("".join(self._chars))
+
     def get_value(self) -> str:
-        return "" if self.placeholder_visible else self.get()
+        if not self.placeholder_enabled:
+            return self.get()
+        if self.placeholder_visible or not self._has_digits():
+            return ""
+        return "".join(self._chars)
+
+    def _selection(self) -> tuple[int, int] | None:
+        try:
+            return int(self.index("sel.first")), int(self.index("sel.last"))
+        except tk.TclError:
+            return None
+
+    def _clear_selection(self) -> bool:
+        selection = self._selection()
+        if selection is None:
+            return False
+        start, end = selection
+        for position in self.DIGIT_POSITIONS:
+            if start <= position < end:
+                self._chars[position] = "_"
+        self.icursor(start)
+        return True
+
+    def _insert_digit(self, digit: str) -> None:
+        self._clear_selection()
+        cursor = int(self.index("insert"))
+        position = next(
+            (position for position in self.DIGIT_POSITIONS if position >= cursor),
+            None,
+        )
+        if position is None:
+            return
+        self._chars[position] = digit
+        self._render()
+        next_position = next(
+            (item for item in self.DIGIT_POSITIONS if item > position),
+            len(self.TEMPLATE),
+        )
+        self.icursor(next_position)
+
+    def _insert_text(self, value: str) -> None:
+        if not self.placeholder_enabled:
+            return
+        self._activate_template()
+        self.icursor(self.DIGIT_POSITIONS[0])
+        for digit in (char for char in value if char in "0123456789"):
+            self._insert_digit(digit)
+
+    def _backspace(self) -> None:
+        if self._clear_selection():
+            self._render()
+            return
+        cursor = int(self.index("insert"))
+        position = next(
+            (position for position in reversed(self.DIGIT_POSITIONS) if position < cursor),
+            None,
+        )
+        if position is not None:
+            self._chars[position] = "_"
+            self._render()
+            self.icursor(position)
+
+    def _delete(self) -> None:
+        if self._clear_selection():
+            self._render()
+            return
+        cursor = int(self.index("insert"))
+        position = next(
+            (position for position in self.DIGIT_POSITIONS if position >= cursor),
+            None,
+        )
+        if position is not None:
+            self._chars[position] = "_"
+            self._render()
+            self.icursor(cursor)
+
+    def _on_key(self, event: Any) -> str | None:
+        if not self.placeholder_enabled:
+            return None
+        if self.placeholder_visible:
+            self._activate_template()
+        if event.keysym == "BackSpace":
+            self._backspace()
+            return "break"
+        if event.keysym == "Delete":
+            self._delete()
+            return "break"
+        if event.state & 0x0004:
+            return None
+        if event.char in "0123456789" and len(event.char) == 1:
+            self._insert_digit(event.char)
+            return "break"
+        if event.char and event.char.isprintable():
+            return "break"
+        return None
+
+    def _paste_clipboard(self, _event: Any = None) -> str | None:
+        if self.placeholder_enabled:
+            try:
+                self._insert_text(self.clipboard_get())
+            except tk.TclError:
+                pass
+            return "break"
+        return None
+
+    def _paste_primary(self, _event: Any = None) -> str | None:
+        if self.placeholder_enabled:
+            try:
+                self._insert_text(self.selection_get(selection="PRIMARY"))
+            except tk.TclError:
+                pass
+            return "break"
+        return None
+
+    def _cut_selection(self, _event: Any = None) -> str | None:
+        if self.placeholder_enabled:
+            self._activate_template()
+            selection = self._selection()
+            if selection is not None:
+                start, end = selection
+                self.clipboard_clear()
+                self.clipboard_append(self.get()[start:end])
+                self._clear_selection()
+                self._render()
+            return "break"
+        return None
 
     def _on_focus_in(self, _event: Any = None) -> None:
-        self.hide_placeholder()
+        if self.placeholder_enabled:
+            self._activate_template()
 
     def _on_focus_out(self, _event: Any = None) -> None:
-        if self.placeholder_enabled and not self.get():
+        if self.placeholder_enabled and not self._has_digits():
             self.show_placeholder()
 
 
@@ -597,8 +795,9 @@ class Application:
         self.start_entry = PlaceholderEntry(
             parameters,
             textvariable=self.start_after_var,
-            width=20,
-            placeholder="ДД.ММ.ГГГГ ЧЧ:ММ:СС",
+            width=24,
+            font=("TkFixedFont", 10),
+            placeholder="dd.mm.yyyy hh24:mi:ss",
         )
         self.start_entry.grid(row=2, column=1, sticky="w", pady=(10, 0))
         ttk.Label(parameters, text="Конечное значение курсора:").grid(
@@ -607,8 +806,9 @@ class Application:
         self.end_entry = PlaceholderEntry(
             parameters,
             textvariable=self.end_value_var,
-            width=20,
-            placeholder="ДД.ММ.ГГГГ ЧЧ:ММ:СС",
+            width=24,
+            font=("TkFixedFont", 10),
+            placeholder="dd.mm.yyyy hh24:mi:ss",
         )
         self.end_entry.grid(row=2, column=3, sticky="w", pady=(10, 0))
         ttk.Label(
@@ -985,8 +1185,7 @@ class Application:
         if not self.connection_is_usable(self.get_connection()):
             messagebox.showwarning(
                 "Запуск",
-                "Сначала установите подключение кнопкой «Подключение» "
-                "в разделе подключения.",
+                "Сначала установите подключение к БД",
                 parent=self.root,
             )
             return
@@ -1072,24 +1271,9 @@ class Application:
                     "Диапазон курсора в SNAPSHOT", str(error), parent=self.root
                 )
                 return
-            if re.search(r"(?is)\bcount\s*\(\s*\*\s*\)", query):
-                warning = (
-                    'Автоматическое разбиение запроса для COUNT(*) небезопасно и не '
-                    'поддерживается. Значение параметра "Записей на блок" не будет '
-                    "учитываться при выполнении запроса.\n\nПродолжить?"
-                )
-            else:
-                warning = (
-                    "Внимание! Запрос будет выполнен одним проходом.\n\n"
-                    + strategy_reason
-                    + "\n\nCHUNK_SIZE не сократит работу PostgreSQL. При ошибке 40001 "
-                    "весь запрос начнётся заново. Продолжить?"
-                )
-            if start_after or end_key:
-                warning += (
-                    "\n\nЗаданный диапазон курсора будет добавлен в основной SELECT "
-                    "и применён при выполнении."
-                )
+            warning = build_snapshot_warning(
+                query, strategy_reason, bool(start_after or end_key)
+            )
             if not messagebox.askokcancel(
                 "Внимание! Запрос будет выполнен одним проходом.",
                 warning,
@@ -1409,11 +1593,6 @@ class Application:
                         write_count_result(output_file, total_count)
                     resources_initialized = True
 
-                if connection is None:
-                    self.emit("status", "Подключение к PostgreSQL…")
-                    connection = self.connect(config)
-                    self.emit("log", "Подключение установлено.")
-
                 cursor_label = (
                     (initial_start or "начало")
                     if last_cursor is None
@@ -1425,6 +1604,10 @@ class Application:
                 )
 
                 try:
+                    if connection is None:
+                        self.emit("status", "Повторное подключение к PostgreSQL…")
+                        connection = self.connect(config)
+                        self.emit("log", "Подключение установлено.")
                     with connection.cursor() as cursor:
                         cursor.execute(chunk.sql, chunk.parameters)
                         rows = cursor.fetchall()
@@ -1434,8 +1617,7 @@ class Application:
                         stopped = True
                         break
 
-                    sqlstate = getattr(error, "sqlstate", None)
-                    if sqlstate == "40001" and retries < max_retries:
+                    if is_recovery_conflict(error) and retries < max_retries:
                         retries += 1
                         self.emit(
                             "log",
@@ -1636,9 +1818,6 @@ class Application:
             retries = 0
             writer = None
             while not self.stop_event.is_set():
-                if connection is None:
-                    self.emit("status", "Подключение к PostgreSQL…")
-                    connection = self.connect(config)
                 parameters = {
                     "last_key": cursor_parameter(last_cursor, cursor_type),
                     "start_key": cursor_parameter(config.get("start_after"), cursor_type),
@@ -1651,6 +1830,10 @@ class Application:
                     f"CUSTOM_CHUNK: блок после курсора {last_cursor or 'начало'}…",
                 )
                 try:
+                    if connection is None:
+                        self.emit("status", "Повторное подключение к PostgreSQL…")
+                        connection = self.connect(config)
+                        self.emit("log", "Подключение установлено.")
                     with connection.cursor() as cursor:
                         cursor.execute(sql, parameters)
                         rows = cursor.fetchall()
@@ -1659,7 +1842,7 @@ class Application:
                     if self.stop_event.is_set():
                         stopped = True
                         break
-                    if getattr(error, "sqlstate", None) == "40001" and retries < max_retries:
+                    if is_recovery_conflict(error) and retries < max_retries:
                         retries += 1
                         self.emit(
                             "log",
@@ -1825,7 +2008,7 @@ class Application:
                     if self.stop_event.is_set():
                         stopped = True
                         break
-                    if getattr(error, "sqlstate", None) == "40001" and retries < max_retries:
+                    if is_recovery_conflict(error) and retries < max_retries:
                         retries += 1
                         self.emit(
                             "log",
