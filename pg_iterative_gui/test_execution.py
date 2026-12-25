@@ -350,7 +350,7 @@ class QueryBuilderTests(unittest.TestCase):
             cursor_type="Number",
         )
         self.assertIn("WHERE id > 0\nAND id BETWEEN %s AND %s\nGROUP BY kind", bounded.sql)
-        self.assertEqual(bounded.parameters, (Decimal("10"), Decimal("20")))
+        self.assertEqual(bounded.parameters, (10, 20))
 
     def test_snapshot_rejects_ambiguous_union_range(self) -> None:
         with self.assertRaises(QueryBuildError):
@@ -362,18 +362,36 @@ class QueryBuilderTests(unittest.TestCase):
                 cursor_type="Number",
             )
 
-    def test_keyset_number_range_uses_decimal_parameters(self) -> None:
+    def test_keyset_number_range_uses_bigint_compatible_parameters(self) -> None:
         chunk = build_chunk_query(
             "SELECT id FROM test",
             "keyset",
             "id",
-            "10",
+            "4000000000000000000",
             5,
-            end_value="20",
+            end_value="4000000000000001000",
             start_inclusive=True,
             cursor_type="Number",
         )
-        self.assertEqual(chunk.parameters, (Decimal("10"), Decimal("20"), 6))
+        self.assertEqual(
+            chunk.parameters,
+            (4000000000000000000, 4000000000000001000, 6),
+        )
+        self.assertIs(type(chunk.parameters[0]), int)
+        self.assertIs(type(chunk.parameters[1]), int)
+
+    def test_keyset_number_range_preserves_fractional_decimal_parameters(self) -> None:
+        chunk = build_chunk_query(
+            "SELECT id FROM test",
+            "keyset",
+            "id",
+            "10.25",
+            5,
+            end_value="20.75",
+            start_inclusive=True,
+            cursor_type="Number",
+        )
+        self.assertEqual(chunk.parameters, (Decimal("10.25"), Decimal("20.75"), 6))
 
     def test_keyset_range_after_comment_is_not_commented_out(self) -> None:
         chunk = build_chunk_query(
@@ -386,7 +404,8 @@ class QueryBuilderTests(unittest.TestCase):
             cursor_type="Number",
         )
         self.assertIn("-- trailing comment\nWHERE id >= %s", chunk.sql)
-        self.assertEqual(chunk.parameters[0], Decimal("10"))
+        self.assertEqual(chunk.parameters[0], 10)
+        self.assertIs(type(chunk.parameters[0]), int)
 
     def test_count_star_snapshot_warning_explains_index_requirement(self) -> None:
         warning = gui.build_snapshot_warning(
@@ -649,18 +668,27 @@ class GuiTests(unittest.TestCase):
 
     def test_composite_cursor_adds_and_removes_blank_columns(self) -> None:
         app = self.app
-        self.assertEqual(app.additional_cursor_frame.winfo_manager(), "")
+        self.assertEqual(len(app.additional_cursor_rows), 0)
         app.composite_cursor_var.set(True)
         self.assertEqual(len(app.additional_cursor_rows), 1)
+        first_entry = app.additional_cursor_rows[0]["entry"]
         self.assertEqual(app.additional_cursor_rows[0]["var"].get(), "")
-        self.assertNotEqual(app.additional_cursor_frame.winfo_manager(), "")
+        self.assertEqual(first_entry.winfo_manager(), "grid")
+        app.root.update_idletasks()
+        self.assertEqual(first_entry.winfo_x(), app.cursor_entry.winfo_x())
+        self.assertEqual(first_entry.winfo_width(), app.cursor_entry.winfo_width())
         app.add_cursor_component()
         self.assertEqual(len(app.additional_cursor_rows), 2)
+        second_entry = app.additional_cursor_rows[1]["entry"]
         self.assertEqual(app.additional_cursor_rows[1]["var"].get(), "")
+        app.root.update_idletasks()
+        self.assertEqual(second_entry.winfo_x(), app.cursor_entry.winfo_x())
+        self.assertEqual(second_entry.winfo_width(), app.cursor_entry.winfo_width())
+        self.assertGreater(second_entry.winfo_y(), first_entry.winfo_y())
         app.remove_cursor_component(1)
         self.assertEqual(len(app.additional_cursor_rows), 1)
         app.composite_cursor_var.set(False)
-        self.assertEqual(app.additional_cursor_frame.winfo_manager(), "")
+        self.assertEqual(first_entry.winfo_manager(), "")
         self.assertEqual(app.get_cursor_expressions(), ())
 
     def test_range_fields_are_hidden_until_enabled(self) -> None:

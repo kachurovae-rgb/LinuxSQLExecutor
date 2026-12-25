@@ -150,6 +150,14 @@ def cursor_parameter(value: Any, cursor_type: str) -> Any:
             parsed = Decimal(text)
             if not parsed.is_finite():
                 raise InvalidOperation
+            # Decimal is sent as PostgreSQL numeric. Comparing a bigint column
+            # with numeric can cast the column itself and bypass its btree index.
+            # Integral values in the int64 range keep their native integer binding.
+            if (
+                parsed == parsed.to_integral_value()
+                and -(2**63) <= parsed <= 2**63 - 1
+            ):
+                return int(parsed)
             return parsed
         if cursor_type == "Date":
             return datetime.fromisoformat(text)

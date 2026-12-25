@@ -865,6 +865,7 @@ class Application:
         panes.add(lower_frame, weight=3)
         parameters = ttk.LabelFrame(lower_frame, text="Параметры выполнения", padding=10)
         parameters.pack(fill="x")
+        self.parameters_frame = parameters
         ttk.Label(parameters, text="Записей на блок:").grid(
             row=0, column=0, sticky="w", padx=(0, 6)
         )
@@ -901,8 +902,8 @@ class Application:
         ttk.Label(parameters, text="SQL-курсор:").grid(
             row=1, column=2, sticky="w", padx=(20, 6), pady=(10, 0)
         )
-        cursor_entry = ttk.Entry(parameters, textvariable=self.cursor_var, width=24)
-        cursor_entry.grid(row=1, column=3, sticky="ew", pady=(10, 0))
+        self.cursor_entry = ttk.Entry(parameters, textvariable=self.cursor_var, width=24)
+        self.cursor_entry.grid(row=1, column=3, sticky="ew", pady=(10, 0))
         self.composite_check = ttk.Checkbutton(
             parameters,
             text="Составной SQL-курсор",
@@ -912,10 +913,6 @@ class Application:
             row=1, column=4, columnspan=2, sticky="w", padx=(20, 0), pady=(10, 0)
         )
 
-        self.additional_cursor_frame = ttk.Frame(parameters)
-        self.additional_cursor_frame.grid(
-            row=2, column=0, columnspan=5, sticky="ew", pady=(6, 0)
-        )
         self.add_cursor_button = ttk.Button(
             parameters, text="+", width=3, command=self.add_cursor_component
         )
@@ -974,19 +971,22 @@ class Application:
         )
         self.end_entry.grid(row=1, column=3, sticky="w", pady=2)
 
-        ttk.Label(
+        self.strategy_description_label = ttk.Label(
             parameters,
             textvariable=self.strategy_description_var,
             wraplength=900,
             foreground="#444444",
-        ).grid(row=5, column=0, columnspan=6, sticky="w", pady=(10, 0))
+        )
+        self.strategy_description_label.grid(
+            row=5, column=0, columnspan=6, sticky="w", pady=(10, 0)
+        )
         self.parameter_controls = [
             chunk_entry,
             delay_entry,
             retries_entry,
             mode_combo,
             help_button,
-            cursor_entry,
+            self.cursor_entry,
             self.composite_check,
             self.add_cursor_button,
             self.range_check,
@@ -1007,9 +1007,9 @@ class Application:
         self.range_type_var.trace_add(
             "write", lambda *_args: self.update_range_placeholders()
         )
-        self.additional_cursor_frame.grid_remove()
         self.add_cursor_button.grid_remove()
         self.range_body.grid_remove()
+        self._layout_cursor_rows()
 
         controls = ttk.Frame(lower_frame)
         controls.pack(fill="x", pady=10)
@@ -1042,27 +1042,26 @@ class Application:
         if enabled:
             if not self.additional_cursor_rows:
                 self.add_cursor_component()
-            self.additional_cursor_frame.grid()
+            else:
+                self._layout_cursor_rows()
             self.add_cursor_button.grid()
         else:
-            self.additional_cursor_frame.grid_remove()
             self.add_cursor_button.grid_remove()
+            self._layout_cursor_rows()
 
     def add_cursor_component(self) -> None:
         if self.running:
             return
         variable = tk.StringVar()
-        row_frame = ttk.Frame(self.additional_cursor_frame)
-        label = ttk.Label(row_frame)
-        entry = ttk.Entry(row_frame, textvariable=variable, width=28)
+        label = ttk.Label(self.parameters_frame)
+        entry = ttk.Entry(self.parameters_frame, textvariable=variable, width=24)
         row: dict[str, Any] = {
-            "frame": row_frame,
             "label": label,
             "var": variable,
             "entry": entry,
         }
         remove_button = ttk.Button(
-            row_frame,
+            self.parameters_frame,
             text="−",
             width=3,
             command=lambda: self.remove_cursor_component(
@@ -1072,17 +1071,56 @@ class Application:
         row["remove"] = remove_button
         self.additional_cursor_rows.append(row)
         self.parameter_controls.extend((entry, remove_button))
-        self._layout_cursor_row(row)
+        self._layout_cursor_rows()
 
-    def _layout_cursor_row(self, row: dict[str, Any]) -> None:
+    def _layout_cursor_rows(self) -> None:
+        visible = self.composite_cursor_var.get()
+        visible_count = len(self.additional_cursor_rows) if visible else 0
+
         for index, item in enumerate(self.additional_cursor_rows, start=2):
             item["label"].configure(text=f"Колонка {index}:")
-            item["frame"].pack_forget()
-        for item in self.additional_cursor_rows:
-            item["frame"].pack(fill="x", pady=2)
-            item["label"].pack(side="left", padx=(0, 6))
-            item["entry"].pack(side="left", fill="x", expand=True)
-            item["remove"].pack(side="left", padx=(6, 0))
+            if visible:
+                item["label"].grid(
+                    row=index,
+                    column=2,
+                    sticky="w",
+                    padx=(20, 6),
+                    pady=(6, 0),
+                )
+                item["entry"].grid(
+                    row=index, column=3, sticky="ew", pady=(6, 0)
+                )
+                item["remove"].grid(
+                    row=index,
+                    column=4,
+                    sticky="e",
+                    padx=(20, 0),
+                    pady=(6, 0),
+                )
+            else:
+                for key in ("label", "entry", "remove"):
+                    item[key].grid_remove()
+
+        range_row = 2 + visible_count
+        self.range_check.grid(
+            row=range_row, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+        self.range_body.grid(
+            row=range_row + 1,
+            column=0,
+            columnspan=6,
+            sticky="ew",
+            pady=(4, 0),
+        )
+        if not self.range_enabled_var.get():
+            self.range_body.grid_remove()
+        self.strategy_description_label.grid(
+            row=range_row + 2,
+            column=0,
+            columnspan=6,
+            sticky="w",
+            pady=(10, 0),
+        )
 
     def remove_cursor_component(self, index: int) -> None:
         if self.running or not 0 <= index < len(self.additional_cursor_rows):
@@ -1092,8 +1130,9 @@ class Application:
             widget = row[key]
             if widget in self.parameter_controls:
                 self.parameter_controls.remove(widget)
-        row["frame"].destroy()
-        self._layout_cursor_row(row)
+        for key in ("label", "entry", "remove"):
+            row[key].destroy()
+        self._layout_cursor_rows()
 
     def get_cursor_expressions(self) -> tuple[str, ...]:
         first = self.cursor_var.get().strip()
