@@ -1,4 +1,4 @@
-"""Safe keyset query rewriting for simple PostgreSQL SELECT and COUNT(*)."""
+"""Safe keyset and partial-COUNT query rewriting for PostgreSQL SELECT."""
 
 from __future__ import annotations
 
@@ -38,6 +38,17 @@ class ChunkQuery:
     mode: str
     source_is_count: bool
     cursor_count: int = 1
+
+
+@dataclass(frozen=True)
+class GroupedChunkQuery:
+    """One partial COUNT(*) block and the layout of its original result."""
+
+    sql: str
+    parameters: tuple[Any, ...]
+    group_indexes: tuple[int, ...]
+    count_index: int
+    result_column_count: int
 
 
 def _skip_quoted(sql: str, start: int, quote: str) -> int:
@@ -238,6 +249,312 @@ def _cursor_aliases(expressions: tuple[str, ...]) -> str:
     return ", ".join(
         f"{expression} AS __pg_cursor_{index}"
         for index, expression in enumerate(expressions, start=1)
+    )
+
+
+def _split_top_level(text: str, delimiter: str = ",") -> list[str]:
+    """Split a SQL fragment without splitting expressions or quoted text."""
+    parts: list[str] = []
+    start = 0
+    index = 0
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char in ("'", '"'):
+            index = _skip_quoted(text, index, char)
+            continue
+        if text.startswith("--", index):
+            end = text.find("\n", index + 2)
+            index = len(text) if end < 0 else end + 1
+            continue
+        if text.startswith("/*", index):
+            comment_depth = 1
+            index += 2
+            while index < len(text) and comment_depth:
+                if text.startswith("/*", index):
+                    comment_depth += 1
+                    index += 2
+                elif text.startswith("*/", index):
+                    comment_depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if comment_depth:
+                raise QueryBuildError("Незакрытый блочный комментарий в SQL-запросе.")
+            continue
+        if char == "$":
+            match = re.match(r"\$[A-Za-z_0-9]*\$", text[index:])
+            if match:
+                dollar = match.group(0)
+                end = text.find(dollar, index + len(dollar))
+                if end < 0:
+                    raise QueryBuildError("Незакрытая dollar-quoted строка в SQL-запросе.")
+                index = end + len(dollar)
+                continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                raise QueryBuildError("Несбалансированные скобки в SQL-запросе.")
+        elif char == delimiter and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+        index += 1
+    if depth:
+        raise QueryBuildError("Несбалансированные скобки в SQL-запросе.")
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _canonical_expression(text: str) -> str:
+    """Ignore formatting and unquoted identifier case, preserving literals."""
+    result: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in ("'", '"'):
+            end = _skip_quoted(text, index, char)
+            result.append(text[index:end])
+            index = end
+            continue
+        if text.startswith("--", index):
+            end = text.find("\n", index + 2)
+            index = len(text) if end < 0 else end + 1
+            continue
+        if text.startswith("/*", index):
+            comment_depth = 1
+            index += 2
+            while index < len(text) and comment_depth:
+                if text.startswith("/*", index):
+                    comment_depth += 1
+                    index += 2
+                elif text.startswith("*/", index):
+                    comment_depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if comment_depth:
+                raise QueryBuildError("Незакрытый блочный комментарий в SQL-запросе.")
+            continue
+        if char == "$":
+            match = re.match(r"\$[A-Za-z_0-9]*\$", text[index:])
+            if match:
+                dollar = match.group(0)
+                end = text.find(dollar, index + len(dollar))
+                if end < 0:
+                    raise QueryBuildError("Незакрытая dollar-quoted строка в SQL-запросе.")
+                result.append(text[index : end + len(dollar)])
+                index = end + len(dollar)
+                continue
+        if not char.isspace():
+            result.append(char.upper())
+        index += 1
+    return "".join(result)
+
+
+def _select_expression_and_alias(text: str) -> tuple[str, str | None]:
+    match = re.fullmatch(
+        r'(?is)(.*)\s+AS\s+("(?:[^"]|"")*"|[a-z_][a-z_0-9$]*)\s*',
+        text.strip(),
+    )
+    if not match:
+        return text.strip(), None
+    return match.group(1).strip(), match.group(2)
+
+
+def build_grouped_chunk_query(
+    user_query: str,
+    cursor_expressions: tuple[str, ...] | list[str],
+    last_value: Any | None,
+    chunk_size: int,
+    range_spec: RangeSpec | None = None,
+) -> GroupedChunkQuery:
+    """Build a partial COUNT block for a structurally verified GROUP BY query."""
+    expressions = tuple(cursor_expressions)
+    if not expressions:
+        raise QueryBuildError("Укажите хотя бы одну колонку SQL-курсора.")
+    if len(expressions) != 1:
+        raise QueryBuildError(
+            "Блочное GROUP BY пока поддерживает один SQL-курсор, не составной."
+        )
+    cursor = _validate_cursor(expressions[0])
+    if chunk_size <= 0:
+        raise QueryBuildError("CHUNK_SIZE должен быть больше нуля.")
+
+    query = user_query.strip()
+    if query.endswith(";"):
+        query = query[:-1].rstrip()
+    words = top_level_words(query)
+    if not words or words[0].value != "SELECT":
+        raise QueryBuildError("Блочное GROUP BY поддерживает запросы, начинающиеся с SELECT.")
+
+    forbidden = {
+        "HAVING": "HAVING",
+        "WINDOW": "WINDOW",
+        "UNION": "UNION",
+        "INTERSECT": "INTERSECT",
+        "EXCEPT": "EXCEPT",
+        "LIMIT": "LIMIT",
+        "OFFSET": "OFFSET",
+        "FETCH": "FETCH",
+        "FOR": "FOR UPDATE/FOR SHARE",
+    }
+    for word in words:
+        if word.value in forbidden:
+            raise QueryBuildError(
+                f"Блочное GROUP BY не поддерживает конструкцию {forbidden[word.value]}."
+            )
+        if word.value == "ORDER":
+            raise QueryBuildError(
+                "Блочное GROUP BY пока не поддерживает ORDER BY; "
+                "используйте SNAPSHOT для сохранения заданного порядка."
+            )
+
+    select_word = words[0]
+    try:
+        from_word = next(word for word in words[1:] if word.value == "FROM")
+    except StopIteration as error:
+        raise QueryBuildError("В запросе не найдено FROM.") from error
+    group_pairs = [
+        (word, words[index + 1])
+        for index, word in enumerate(words[:-1])
+        if word.value == "GROUP" and words[index + 1].value == "BY"
+    ]
+    if len(group_pairs) != 1:
+        raise QueryBuildError("В запросе должен быть один GROUP BY.")
+    group_word, by_word = group_pairs[0]
+    if group_word.start < from_word.start:
+        raise QueryBuildError("Не удалось определить положение GROUP BY.")
+
+    select_list = query[select_word.end : from_word.start].strip()
+    if re.match(r"(?is)^DISTINCT\b", select_list):
+        raise QueryBuildError("Блочное GROUP BY не поддерживает SELECT DISTINCT.")
+    select_items = _split_top_level(select_list)
+    group_list = query[by_word.end :].strip()
+    group_items = _split_top_level(group_list)
+    if not select_items or any(not item for item in select_items + group_items):
+        raise QueryBuildError("Не удалось разобрать список SELECT или GROUP BY.")
+
+    count_pattern = re.compile(
+        r'(?is)^count\s*\(\s*\*\s*\)\s*'
+        r'(?:as\s+)?(?:"[^"]+"|[a-z_][a-z_0-9$]*)?\s*$'
+    )
+    count_indexes = [
+        index for index, item in enumerate(select_items) if count_pattern.fullmatch(item)
+    ]
+    if len(count_indexes) != 1:
+        raise QueryBuildError(
+            "Блочное GROUP BY поддерживает ровно один COUNT(*) и групповые поля."
+        )
+    count_index = count_indexes[0]
+    partial_select_items = list(select_items)
+    partial_select_items[count_index] = re.sub(
+        r"(?is)^count\s*\(\s*\*\s*\)",
+        lambda _match: f"count(DISTINCT {cursor})",
+        select_items[count_index],
+        count=1,
+    )
+    partial_select_list = ", ".join(partial_select_items)
+    source_group_indexes = tuple(
+        index for index in range(len(select_items)) if index != count_index
+    )
+    if not source_group_indexes:
+        raise QueryBuildError("В запросе с COUNT(*) нет групповых полей.")
+    if len(group_items) != len(source_group_indexes):
+        raise QueryBuildError(
+            "Все групповые поля должны быть перечислены в SELECT, а каждый элемент "
+            "GROUP BY должен соответствовать одному групповому полю."
+        )
+
+    expression_indexes: dict[str, int] = {}
+    alias_indexes: dict[str, int] = {}
+    for index in source_group_indexes:
+        expression, alias = _select_expression_and_alias(select_items[index])
+        canonical = _canonical_expression(expression)
+        if not canonical or canonical in expression_indexes:
+            raise QueryBuildError("Не удалось однозначно сопоставить групповые поля SELECT.")
+        expression_indexes[canonical] = index
+        if alias:
+            alias_indexes[_canonical_expression(alias)] = index
+
+    mapped_group_indexes: list[int] = []
+    for item in group_items:
+        if re.fullmatch(r"[0-9]+", item):
+            position = int(item) - 1
+            mapped = position if position in source_group_indexes else None
+        else:
+            canonical = _canonical_expression(item)
+            mapped = expression_indexes.get(canonical)
+            if mapped is None:
+                mapped = alias_indexes.get(canonical)
+        if mapped is None:
+            raise QueryBuildError(
+                "Элемент GROUP BY не соответствует групповому полю SELECT. "
+                "Скрытые группировки и HAVING требуют SNAPSHOT."
+            )
+        mapped_group_indexes.append(mapped)
+    if set(mapped_group_indexes) != set(source_group_indexes):
+        raise QueryBuildError("GROUP BY содержит повторяющиеся или лишние групповые поля.")
+
+    from_and_where = query[from_word.start : group_word.start].rstrip()
+    has_where = any(
+        word.value == "WHERE" and from_word.start <= word.start < group_word.start
+        for word in words
+    )
+
+    def add_conditions(source: str, conditions: list[str]) -> str:
+        if not conditions:
+            return source
+        return source + "\n" + ("AND " if has_where else "WHERE ") + " AND ".join(conditions)
+
+    key_conditions: list[str] = []
+    parameters: list[Any] = []
+    if last_value is not None:
+        key_conditions.append(f"{cursor} > %s")
+        parameters.append(last_value)
+    range_clause, range_parameters = _range_clause(range_spec)
+    if range_clause:
+        key_conditions.append(range_clause)
+        parameters.extend(range_parameters)
+    key_source = add_conditions(from_and_where, key_conditions)
+    outer_source = add_conditions(
+        from_and_where,
+        [f"{cursor} IN (SELECT __pg_cursor FROM __pg_chunk_keys)"],
+    )
+    parameters.append(chunk_size)
+
+    sql = f"""WITH __pg_chunk_keys AS MATERIALIZED (
+    SELECT {cursor} AS __pg_cursor
+    {key_source}
+    GROUP BY {cursor}
+    ORDER BY {cursor}
+    LIMIT %s
+),
+__pg_chunk_metadata AS (
+    SELECT
+        max(__pg_cursor) AS __pg_chunk_key,
+        count(*) AS __pg_chunk_key_count,
+        count(*) FILTER (WHERE __pg_cursor IS NULL) AS __pg_chunk_null_count
+    FROM __pg_chunk_keys
+)
+SELECT
+    r.*,
+    m.__pg_chunk_key,
+    m.__pg_chunk_key_count,
+    m.__pg_chunk_null_count
+FROM __pg_chunk_metadata AS m
+LEFT JOIN (
+    SELECT {partial_select_list}, TRUE AS __pg_result_present
+    {outer_source}
+    GROUP BY {group_list}
+) AS r ON TRUE"""
+    return GroupedChunkQuery(
+        sql=sql,
+        parameters=tuple(parameters),
+        group_indexes=source_group_indexes,
+        count_index=count_index,
+        result_column_count=len(select_items),
     )
 
 
@@ -508,10 +825,36 @@ def choose_strategy(
     expressions = (cursor,) if isinstance(cursor, str) else tuple(cursor)
     try:
         chunk = build_keyset_query(user_query, "auto", expressions, None, chunk_size)
-    except QueryBuildError as error:
+    except QueryBuildError as keyset_error:
+        try:
+            build_grouped_chunk_query(
+                user_query,
+                expressions,
+                None,
+                chunk_size,
+            )
+        except QueryBuildError as grouped_error:
+            has_group_by = False
+            try:
+                words = top_level_words(user_query)
+                has_group_by = any(
+                    word.value == "GROUP"
+                    and index + 1 < len(words)
+                    and words[index + 1].value == "BY"
+                    for index, word in enumerate(words)
+                )
+            except QueryBuildError:
+                pass
+            reason = grouped_error if has_group_by else keyset_error
+            return StrategyChoice(
+                "snapshot",
+                "Автоматическое разбиение небезопасно или не поддерживается: " + str(reason),
+            )
         return StrategyChoice(
-            "snapshot",
-            "Автоматическое разбиение небезопасно или не поддерживается: " + str(error),
+            "grouped",
+            "GROUP BY с одним COUNT(*) разбивается по уникальным значениям курсора; "
+            "в каждой группе считаются уникальные ключи базовой таблицы, а частичные "
+            "результаты автоматически суммируются.",
         )
 
     if chunk.mode == "count":

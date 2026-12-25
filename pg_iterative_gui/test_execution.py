@@ -20,6 +20,7 @@ from query_engine import (
     QueryBuildError,
     RangeSpec,
     build_chunk_query,
+    build_grouped_chunk_query,
     build_keyset_query,
     build_snapshot_query,
     build_snapshot_query_with_range,
@@ -65,6 +66,43 @@ class FakeCursor:
             self.rows = [(value,) for value in self.connection.source]
             self.description = [SimpleNamespace(name="id")]
             self.stream_finished = False
+            return
+        if self.connection.mode == "grouped":
+            limit = parameters[-1]
+            start = int(parameters[0]) if len(parameters) > 1 else -1
+            failure = self.connection.failure
+            if failure and start == failure[0] and not self.connection.failed:
+                self.connection.failed = True
+                raise FakeDatabaseError("Simulated database error", failure[1])
+            keys = list(dict.fromkeys(
+                value[0] for value in self.connection.source
+                if value[0] is None or value[0] > start
+            ))[:limit]
+            null_count = sum(key is None for key in keys)
+            chunk_key = max(keys) if keys and not null_count else None
+            if not keys:
+                self.rows = [(None, None, None, None, 0, 0)]
+            else:
+                groups: dict[object, int] = {}
+                for key in keys:
+                    matching = [
+                        value for value in self.connection.source if value[0] == key
+                    ]
+                    if matching:
+                        day = matching[0][1]
+                        groups[day] = groups.get(day, 0) + 1
+                self.rows = [
+                    (day, count, True, chunk_key, len(keys), null_count)
+                    for day, count in groups.items()
+                ]
+            self.description = [
+                SimpleNamespace(name="day"),
+                SimpleNamespace(name="count(*)"),
+                SimpleNamespace(name="__pg_result_present"),
+                SimpleNamespace(name="__pg_chunk_key"),
+                SimpleNamespace(name="__pg_chunk_key_count"),
+                SimpleNamespace(name="__pg_chunk_null_count"),
+            ]
             return
         if self.connection.mode == "composite":
             limit = parameters[-1]
@@ -307,6 +345,101 @@ class QueryBuilderTests(unittest.TestCase):
         choice = choose_strategy("SELECT count(*) FROM tran t", "t.id", 100)
         self.assertEqual(choice.strategy, "base_key")
 
+    def test_auto_chooses_grouped_count_for_date_groups(self) -> None:
+        query = (
+            "SELECT trunc(t.regtime), count(*) FROM tran t "
+            "JOIN doer d ON d.tranid = t.id "
+            "WHERE d.partyid IN ('27', '48') "
+            "GROUP BY trunc(t.regtime)"
+        )
+        choice = choose_strategy(query, "t.id", 5000)
+        self.assertEqual(choice.strategy, "grouped")
+        self.assertIn("уникальные ключи базовой таблицы", choice.reason)
+
+    def test_grouped_chunk_counts_distinct_cursor_and_applies_range(self) -> None:
+        query = (
+            "SELECT trunc(t.regtime) AS day, count(*) AS total "
+            "FROM tran t JOIN doer d ON d.tranid = t.id "
+            "WHERE t.result = 'InvalidRequest' "
+            "GROUP BY trunc(t.regtime)"
+        )
+        chunk = build_grouped_chunk_query(
+            query,
+            ("t.id",),
+            100,
+            5000,
+            RangeSpec("t.id", "200", "300", "Number", True),
+        )
+        self.assertIn("WITH __pg_chunk_keys AS MATERIALIZED", chunk.sql)
+        self.assertIn(
+            "SELECT trunc(t.regtime) AS day, count(DISTINCT t.id) AS total",
+            chunk.sql,
+        )
+        self.assertIn("t.id IN (SELECT __pg_cursor FROM __pg_chunk_keys)", chunk.sql)
+        self.assertIn("GROUP BY trunc(t.regtime)", chunk.sql)
+        self.assertEqual(chunk.parameters, (100, 200, 300, 5000))
+        self.assertTrue(all(type(value) is int for value in chunk.parameters))
+        self.assertEqual(chunk.group_indexes, (0,))
+        self.assertEqual(chunk.count_index, 1)
+        self.assertEqual(chunk.result_column_count, 2)
+
+    def test_grouped_chunk_maps_group_alias_and_multiple_select_fields(self) -> None:
+        chunk = build_grouped_chunk_query(
+            "SELECT t.kind AS kind, trunc(t.regtime) AS day, count(*) "
+            "FROM tran t GROUP BY day, kind",
+            ("t.id",),
+            None,
+            100,
+        )
+        self.assertEqual(chunk.group_indexes, (0, 1))
+        self.assertEqual(chunk.count_index, 2)
+        self.assertIn("GROUP BY day, kind", chunk.sql)
+
+    def test_grouped_hidden_group_falls_back_to_snapshot(self) -> None:
+        choice = choose_strategy(
+            "SELECT t.kind, count(*) FROM tran t GROUP BY t.id, t.kind",
+            "t.id",
+            100,
+        )
+        self.assertEqual(choice.strategy, "snapshot")
+        self.assertIn("Все групповые поля", choice.reason)
+
+    def test_grouped_order_and_composite_cursor_fall_back_to_snapshot(self) -> None:
+        ordered = choose_strategy(
+            "SELECT t.kind, count(*) FROM tran t GROUP BY t.kind ORDER BY t.kind",
+            "t.id",
+            100,
+        )
+        composite = choose_strategy(
+            "SELECT t.kind, count(*) FROM tran t GROUP BY t.kind",
+            ("t.id", "t.regtime"),
+            100,
+        )
+        self.assertEqual(ordered.strategy, "snapshot")
+        self.assertIn("ORDER BY", ordered.reason)
+        self.assertEqual(composite.strategy, "snapshot")
+        self.assertIn("один SQL-курсор", composite.reason)
+
+    def test_grouped_count_is_not_bound_to_tran_and_doer(self) -> None:
+        query = (
+            "SELECT o.status, count(*) AS orders_count "
+            "FROM orders o JOIN payments p ON p.order_id = o.id "
+            "WHERE p.state = 'Paid' "
+            "GROUP BY o.status"
+        )
+        choice = choose_strategy(query, "o.id", 5000)
+        chunk = build_grouped_chunk_query(query, ("o.id",), None, 5000)
+        self.assertEqual(choice.strategy, "grouped")
+        self.assertIn("count(DISTINCT o.id) AS orders_count", chunk.sql)
+        self.assertIn("FROM orders o JOIN payments p ON p.order_id = o.id", chunk.sql)
+        self.assertIn("WHERE p.state = 'Paid'", chunk.sql)
+        self.assertIn("GROUP BY o.status", chunk.sql)
+        self.assertNotIn("tran", chunk.sql.lower())
+        self.assertNotIn("doer", chunk.sql.lower())
+        self.assertEqual(chunk.parameters, (5000,))
+        self.assertEqual(chunk.group_indexes, (0,))
+        self.assertEqual(chunk.count_index, 1)
+
     def test_auto_falls_back_to_snapshot_for_with(self) -> None:
         choice = choose_strategy("WITH q AS (SELECT 1) SELECT * FROM q", "id", 100)
         self.assertEqual(choice.strategy, "snapshot")
@@ -408,11 +541,9 @@ class QueryBuilderTests(unittest.TestCase):
         self.assertIs(type(chunk.parameters[0]), int)
 
     def test_count_star_snapshot_warning_explains_index_requirement(self) -> None:
-        warning = gui.build_snapshot_warning(
-            "select count(*) from tran",
-            "Причина выбора SNAPSHOT.",
-            False,
-        )
+        query = "select count(*) from tran"
+        choice = choose_strategy(query, (), 5000)
+        warning = gui.build_snapshot_warning(query, choice.reason, False)
         self.assertEqual(
             warning,
             "Автоматическое разбитие запроса COUNT(*) без использования "
@@ -422,6 +553,12 @@ class QueryBuilderTests(unittest.TestCase):
             "текущей таблицы. Например, tran.id для таблицы tran.\n\n"
             "Продолжить?",
         )
+
+    def test_grouped_count_with_cursor_does_not_show_snapshot_warning(self) -> None:
+        query = "SELECT trunc(t.regtime), count(*) FROM tran t GROUP BY trunc(t.regtime)"
+        choice = choose_strategy(query, "t.id", 5000)
+        self.assertEqual(choice.strategy, "grouped")
+        self.assertNotIn("SQL-индекс", choice.reason)
 
     def test_snapshot_warning_order_and_wording(self) -> None:
         warning = gui.build_snapshot_warning(
@@ -477,6 +614,28 @@ class EditorAndCursorTests(unittest.TestCase):
         self.assertEqual(normalized, "2026-12-24 15:30:00")
         with self.assertRaises(ValueError):
             gui.parse_cursor_value("24.12.2026", "Date", "Тест")
+
+    def test_group_key_canonicalizes_equal_numeric_representations(self) -> None:
+        self.assertEqual(
+            gui.encode_group_key_value(Decimal("1.0")),
+            gui.encode_group_key_value(Decimal("1.00")),
+        )
+        self.assertEqual(
+            gui.encode_group_key_value(Decimal("-0.00")),
+            gui.encode_group_key_value(Decimal("0")),
+        )
+        self.assertEqual(
+            gui.encode_group_key_value(-0.0),
+            gui.encode_group_key_value(0.0),
+        )
+        self.assertNotEqual(
+            gui.encode_group_value(Decimal("1.0")),
+            gui.encode_group_value(Decimal("1.00")),
+        )
+
+    def test_null_group_value_survives_serialization(self) -> None:
+        payload = gui.encode_group_value(None)
+        self.assertIsNone(gui.decode_group_value(payload))
 
     def test_native_cursor_values_survive_checkpoint_serialization(self) -> None:
         values = (
@@ -787,6 +946,7 @@ class ExecutionTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(dir=Path.cwd())
         self.directory = Path(self.temporary.name)
         self.progress = self.directory / "query_progress.json"
+        self.grouped_state = self.directory / "query_grouped_progress.sqlite3"
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -805,6 +965,8 @@ class ExecutionTests(unittest.TestCase):
         query = (
             "SELECT count(*) FROM test"
             if mode == "count"
+            else "SELECT day, count(*) FROM test GROUP BY day"
+            if mode == "grouped"
             else "WITH q AS (SELECT 1) SELECT * FROM q"
             if mode == "snapshot"
             else "SELECT :last_key, :chunk_size"
@@ -833,12 +995,14 @@ class ExecutionTests(unittest.TestCase):
             "max_retries": 1,
             "requested_mode": (
                 "base_key" if mode == "count"
+                else "grouped" if mode == "grouped"
                 else "snapshot" if mode == "snapshot"
                 else "custom" if mode == "custom"
                 else "keyset"
             ),
             "strategy": (
                 "base_key" if mode == "count"
+                else "grouped" if mode == "grouped"
                 else "snapshot" if mode == "snapshot"
                 else "custom" if mode == "custom"
                 else "keyset"
@@ -856,7 +1020,7 @@ class ExecutionTests(unittest.TestCase):
         app = self.make_app(connection)
         with patch.object(gui, "APP_DIR", self.directory), patch.object(
             gui, "PROGRESS_PATH", self.progress
-        ):
+        ), patch.object(gui, "GROUPED_STATE_PATH", self.grouped_state):
             query_mode = "count" if connection.mode == "base_count" else connection.mode
             app.execute_query(self.config(query_mode), saved_state, resume)
         events = []
@@ -1086,6 +1250,95 @@ class ExecutionTests(unittest.TestCase):
             "Выполнение завершено. Выполнено блоков: 4. Отобрано записей: 5",
             logs,
         )
+
+    @staticmethod
+    def grouped_source() -> list[tuple[int, date, int]]:
+        first = date(2026, 12, 20)
+        second = date(2026, 12, 21)
+        return [
+            (1, first, 2),
+            (2, first, 3),
+            (3, second, 4),
+            (4, first, 1),
+        ]
+
+    def test_grouped_count_merges_groups_and_deduplicates_join_rows(self) -> None:
+        events, files = self.run_query(
+            FakeConnection(source=self.grouped_source(), mode="grouped")
+        )
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tcount(*)", "2026-12-20\t3", "2026-12-21\t1"],
+        )
+        self.assertFalse(self.progress.exists())
+        self.assertFalse(self.grouped_state.exists())
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertIn(
+            "Выполнение завершено. Выполнено блоков: 3. Отобрано записей: 4",
+            logs,
+        )
+
+    def test_grouped_recovery_conflict_does_not_double_partial_counts(self) -> None:
+        events, files = self.run_query(
+            FakeConnection(
+                failure=(2, "40001"),
+                source=self.grouped_source(),
+                mode="grouped",
+            )
+        )
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tcount(*)", "2026-12-20\t3", "2026-12-21\t1"],
+        )
+        logs = [str(payload) for name, payload in events if name == "log"]
+        self.assertTrue(any("повтор GROUPED с тем же курсором" in item for item in logs))
+
+    def test_grouped_checkpoint_resume_uses_committed_sqlite_cursor(self) -> None:
+        initial = FakeConnection(
+            failure=(2, "42703"),
+            source=self.grouped_source(),
+            mode="grouped",
+        )
+        events, files = self.run_query(initial)
+        self.assertIn("error", [name for name, _payload in events], events)
+        self.assertTrue(self.progress.exists())
+        self.assertTrue(self.grouped_state.exists())
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tcount(*)", "2026-12-20\t2"],
+        )
+        state = json.loads(self.progress.read_text(encoding="utf-8"))
+
+        resumed = FakeConnection(source=self.grouped_source(), mode="grouped")
+        events, files = self.run_query(resumed, state, resume=True)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tcount(*)", "2026-12-20\t3", "2026-12-21\t1"],
+        )
+        self.assertFalse(self.progress.exists())
+        self.assertFalse(self.grouped_state.exists())
+
+    def test_grouped_empty_result_contains_only_original_header(self) -> None:
+        events, files = self.run_query(FakeConnection(source=[], mode="grouped"))
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tcount(*)"],
+        )
+
+    def test_grouped_null_cursor_is_rejected_without_advancing(self) -> None:
+        events, _files = self.run_query(
+            FakeConnection(source=[(None, date(2026, 12, 20), 2)], mode="grouped")
+        )
+        self.assertIn("error", [name for name, _payload in events], events)
+        error = next(payload for name, payload in events if name == "error")
+        self.assertIn("SQL-курсор вернул NULL", error[0])
+        state = json.loads(self.progress.read_text(encoding="utf-8"))
+        self.assertIsNone(state["last_cursor"])
+        self.assertEqual(state["total_count"], 0)
 
     def test_snapshot_executes_arbitrary_query_once(self) -> None:
         connection = FakeConnection(source=[1, 2, 3], mode="snapshot")
