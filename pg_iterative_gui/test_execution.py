@@ -1383,6 +1383,82 @@ class GuiTests(unittest.TestCase):
         self.assertLess(len(content), 4000)
         dialog.destroy()
 
+    def test_clear_query_parameters_restores_defaults_and_clears_query_fields(self) -> None:
+        app = self.app
+        self.assertEqual(
+            str(app.clear_query_button.cget("text")), "Очистить параметры запроса"
+        )
+        self.assertEqual(app.clear_query_button.winfo_manager(), "pack")
+        self.assertEqual(
+            str(app.clear_query_button.master), str(app.sql_help_button.master)
+        )
+        self.assertEqual(app.clear_query_button.pack_info()["side"], "left")
+        self.assertEqual(app.sql_help_button.pack_info()["side"], "left")
+
+        app.sql_text.insert("1.0", "SELECT id FROM test")
+        app.chunk_var.set("100")
+        app.delay_var.set("7")
+        app.retries_var.set("3")
+        app.mode_var.set("KEYSET")
+        app.cursor_var.set("id")
+        app.composite_cursor_var.set(True)
+        app.additional_cursor_rows[0]["var"].set("regtime")
+        app.add_cursor_component()
+        app.additional_cursor_rows[1]["var"].set("seq")
+        app.range_enabled_var.set(True)
+        app.range_column_var.set("regtime")
+        app.range_type_var.set("Date")
+        app.start_entry._on_focus_in()
+        app.start_entry._insert_text("24122026153000")
+        app.end_entry._on_focus_in()
+        app.end_entry._insert_text("25122026183000")
+        app.host_var.set("db.example.com")
+        app.user_var.set("reader")
+        app.log("Журнал должен сохраниться")
+
+        app.clear_query_button.invoke()
+
+        self.assertEqual(app.sql_text.get("1.0", "end-1c"), "")
+        self.assertEqual(app.chunk_var.get(), "5000")
+        self.assertEqual(app.delay_var.get(), "30")
+        self.assertEqual(app.retries_var.get(), "20")
+        self.assertEqual(app.mode_var.get(), "Авто")
+        self.assertEqual(app.cursor_var.get(), "")
+        self.assertFalse(app.composite_cursor_var.get())
+        self.assertEqual(app.additional_cursor_rows, [])
+        self.assertEqual(app.get_cursor_expressions(), ())
+        self.assertEqual(app.add_cursor_button.winfo_manager(), "")
+        self.assertFalse(app.range_enabled_var.get())
+        self.assertEqual(app.range_column_var.get(), "")
+        self.assertEqual(app.range_type_var.get(), "")
+        self.assertEqual(app.start_entry.get_value(), "")
+        self.assertEqual(app.end_entry.get_value(), "")
+        self.assertEqual(app.start_after_var.get(), "")
+        self.assertEqual(app.end_value_var.get(), "")
+        self.assertEqual(app.range_body.winfo_manager(), "")
+        self.assertEqual(app.host_var.get(), "db.example.com")
+        self.assertEqual(app.user_var.get(), "reader")
+        self.assertIn("Журнал должен сохраниться", app.log_text.get("1.0", "end-1c"))
+
+        app.sql_text.insert("1.0", "SELECT 1")
+        app.set_running(True)
+        self.assertEqual(str(app.clear_query_button.cget("state")), "disabled")
+        app.clear_query_parameters()
+        self.assertEqual(app.sql_text.get("1.0", "end-1c"), "SELECT 1")
+        app.set_running(False)
+        app.clear_query_button.invoke()
+
+        app.save_last_session()
+        self.root.after_cancel(app.poll_job)
+        self.root.destroy()
+        self.root = gui.tk.Tk()
+        self.root.withdraw()
+        self.app = gui.Application(self.root)
+        self.assertEqual(self.app.sql_text.get("1.0", "end-1c"), "")
+        self.assertEqual(self.app.range_type_var.get(), "")
+        self.assertFalse(self.app.range_enabled_var.get())
+        self.assertFalse(self.app.composite_cursor_var.get())
+
     def test_composite_cursor_adds_and_removes_blank_columns(self) -> None:
         app = self.app
         self.assertEqual(len(app.additional_cursor_rows), 0)
@@ -1415,6 +1491,42 @@ class GuiTests(unittest.TestCase):
         self.assertNotEqual(app.range_body.winfo_manager(), "")
         app.range_enabled_var.set(False)
         self.assertEqual(app.range_body.winfo_manager(), "")
+
+    def test_version_and_fixed_hidden_ssl_mode(self) -> None:
+        app = self.app
+        self.assertEqual(gui.APP_VERSION, "v.1.0")
+        self.assertEqual(str(app.version_label.cget("text")), "v.1.0")
+        self.assertEqual(
+            str(app.version_label.master), str(app.connection_status_label.master)
+        )
+        packed_labels = app.version_label.master.pack_slaves()
+        self.assertLess(
+            packed_labels.index(app.version_label),
+            packed_labels.index(app.connection_status_label),
+        )
+        self.assertEqual(app.version_label.pack_info()["side"], "top")
+        self.assertEqual(app.connection_status_label.pack_info()["side"], "top")
+
+        self.assertEqual(app.sslmode_label.winfo_manager(), "")
+        self.assertEqual(app.sslmode_combo.winfo_manager(), "")
+        self.assertEqual(tuple(app.sslmode_combo.cget("values")), ("prefer",))
+        self.assertEqual(app.sslmode_var.get(), "prefer")
+
+        app.profiles["legacy"] = {
+            "host": "db.example.com",
+            "port": 5432,
+            "database": "reports",
+            "sslmode": "verify-full",
+        }
+        app.profile_var.set("legacy")
+        app.select_profile()
+        self.assertEqual(app.sslmode_var.get(), "prefer")
+
+        app.user_var.set("reader")
+        app.sslmode_var.set("require")
+        settings = app.parse_connection_settings()
+        self.assertIsNotNone(settings)
+        self.assertEqual(settings["sslmode"], "prefer")
 
     def test_connection_indicator_collapse_and_parameter_hold(self) -> None:
         app = self.app

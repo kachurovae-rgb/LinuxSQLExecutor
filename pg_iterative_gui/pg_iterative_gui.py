@@ -46,6 +46,7 @@ except ImportError:
 
 
 APP_NAME = "PostgreSQL — итерационные запросы"
+APP_VERSION = "v.1.0"
 # In a PyInstaller onefile build __file__ points to a temporary extraction
 # directory. Keep profiles, progress and results beside the executable instead.
 if getattr(sys, "frozen", False):
@@ -1153,7 +1154,7 @@ class Application:
         )
         self.range_column_var = tk.StringVar(value=session_text("range_expression"))
         restored_range_type = session_text("range_type", "String")
-        if restored_range_type not in ("String", "Number", "Date"):
+        if restored_range_type not in ("", "String", "Number", "Date"):
             restored_range_type = "String"
         self.range_type_var = tk.StringVar(value=restored_range_type)
         self.start_after_var = tk.StringVar(value=session_text("start_after"))
@@ -1213,9 +1214,16 @@ class Application:
             connection_header, text="●", foreground="#888888", font=("TkDefaultFont", 13)
         )
         self.connection_indicator.pack(side="right", padx=(6, 2))
-        ttk.Label(
-            connection_header, textvariable=self.connection_status_var
-        ).pack(side="right")
+        connection_state = ttk.Frame(connection_header)
+        connection_state.pack(side="right")
+        self.version_label = ttk.Label(
+            connection_state, text=APP_VERSION, foreground="#555555"
+        )
+        self.version_label.pack(anchor="e")
+        self.connection_status_label = ttk.Label(
+            connection_state, textvariable=self.connection_status_var
+        )
+        self.connection_status_label.pack(anchor="e")
 
         self.connection_body = ttk.Frame(connection, padding=(4, 8, 4, 4))
         self.connection_body.pack(fill="x")
@@ -1261,18 +1269,15 @@ class Application:
             row=3, column=0, sticky="w", padx=(0, 6), pady=4
         )
         database_entry = ttk.Entry(body, textvariable=self.database_var)
-        database_entry.grid(row=3, column=1, sticky="ew", pady=4)
-        ttk.Label(body, text="SSL mode:").grid(
-            row=3, column=2, sticky="w", padx=(12, 6), pady=4
-        )
-        sslmode_combo = ttk.Combobox(
+        database_entry.grid(row=3, column=1, columnspan=4, sticky="ew", pady=4)
+        self.sslmode_label = ttk.Label(body, text="SSL mode:")
+        self.sslmode_combo = ttk.Combobox(
             body,
             textvariable=self.sslmode_var,
-            values=("disable", "allow", "prefer", "require", "verify-ca", "verify-full"),
+            values=("prefer",),
             width=12,
             state="readonly",
         )
-        sslmode_combo.grid(row=3, column=3, columnspan=2, sticky="ew", pady=4)
 
         ttk.Label(body, text="Пользователь:").grid(
             row=4, column=0, sticky="w", padx=(0, 6), pady=4
@@ -1296,7 +1301,6 @@ class Application:
             host_entry,
             port_entry,
             database_entry,
-            sslmode_combo,
             user_entry,
             password_entry,
         ]
@@ -1313,12 +1317,20 @@ class Application:
             ),
             foreground="#444444",
         ).pack(anchor="w", pady=(0, 5))
+        sql_actions = ttk.Frame(sql_frame)
+        sql_actions.pack(fill="x", pady=(0, 7))
         self.sql_help_button = ttk.Button(
-            sql_frame,
+            sql_actions,
             text="Справка по разбивке SQL",
             command=self.show_sql_splitting_help,
         )
-        self.sql_help_button.pack(anchor="w", pady=(0, 7))
+        self.sql_help_button.pack(side="left")
+        self.clear_query_button = ttk.Button(
+            sql_actions,
+            text="Очистить параметры запроса",
+            command=self.clear_query_parameters,
+        )
+        self.clear_query_button.pack(side="left", padx=(8, 0))
         self.sql_text = PostgreSqlEditor(
             sql_frame, height=14, wrap="none", undo=True, font=("TkFixedFont", 10)
         )
@@ -1458,6 +1470,7 @@ class Application:
             range_type_combo,
             self.start_entry,
             self.end_entry,
+            self.clear_query_button,
         ]
         self.mode_var.trace_add(
             "write", lambda *_args: self.update_strategy_description()
@@ -1601,6 +1614,27 @@ class Application:
         for key in ("label", "entry", "remove"):
             row[key].destroy()
         self._layout_cursor_rows()
+
+    def clear_query_parameters(self) -> None:
+        if self.running:
+            return
+        self.sql_text.delete("1.0", "end")
+        self.chunk_var.set("5000")
+        self.delay_var.set("30")
+        self.retries_var.set("20")
+        self.mode_var.set("Авто")
+
+        self.cursor_var.set("")
+        self.composite_cursor_var.set(False)
+        while self.additional_cursor_rows:
+            self.remove_cursor_component(len(self.additional_cursor_rows) - 1)
+
+        self.range_enabled_var.set(False)
+        self.range_column_var.set("")
+        self.range_type_var.set("")
+        self.start_after_var.set("")
+        self.end_value_var.set("")
+        self.update_range_placeholders()
 
     def save_last_session(self) -> None:
         cursor_expressions = [self.cursor_var.get()]
@@ -1798,7 +1832,7 @@ class Application:
         self.host_var.set(str(profile.get("host", "localhost")))
         self.port_var.set(str(profile.get("port", 5432)))
         self.database_var.set(str(profile.get("database", "")))
-        self.sslmode_var.set(str(profile.get("sslmode", "prefer")))
+        self.sslmode_var.set("prefer")
         self.user_var.set("")
         self.password_var.set("")
         self.status_var.set("Профиль загружен. Введите пользователя и пароль.")
@@ -1833,7 +1867,7 @@ class Application:
             "host": host,
             "port": port,
             "database": database,
-            "sslmode": self.sslmode_var.get(),
+            "sslmode": "prefer",
         }
         try:
             atomic_write_json(PROFILES_PATH, self.profiles)
@@ -1890,7 +1924,7 @@ class Application:
             "host": host,
             "port": port,
             "database": database,
-            "sslmode": self.sslmode_var.get(),
+            "sslmode": "prefer",
             "user": user,
             "password": self.password_var.get(),
         }
