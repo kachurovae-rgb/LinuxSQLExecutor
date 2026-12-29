@@ -49,6 +49,7 @@ class GroupedChunkQuery:
     group_indexes: tuple[int, ...]
     count_index: int
     result_column_count: int
+    cursor_count: int = 1
 
 
 def _skip_quoted(sql: str, start: int, quote: str) -> int:
@@ -371,14 +372,13 @@ def build_grouped_chunk_query(
     range_spec: RangeSpec | None = None,
 ) -> GroupedChunkQuery:
     """Build a partial COUNT block for a structurally verified GROUP BY query."""
-    expressions = tuple(cursor_expressions)
+    expressions = tuple(_validate_cursor(value) for value in cursor_expressions)
     if not expressions:
         raise QueryBuildError("Укажите хотя бы одну колонку SQL-курсора.")
-    if len(expressions) != 1:
-        raise QueryBuildError(
-            "Блочное GROUP BY пока поддерживает один SQL-курсор, не составной."
-        )
-    cursor = _validate_cursor(expressions[0])
+    cursor_sql = ", ".join(expressions)
+    distinct_cursor = (
+        expressions[0] if len(expressions) == 1 else f"({cursor_sql})"
+    )
     if chunk_size <= 0:
         raise QueryBuildError("CHUNK_SIZE должен быть больше нуля.")
 
@@ -451,7 +451,7 @@ def build_grouped_chunk_query(
     partial_select_items = list(select_items)
     partial_select_items[count_index] = re.sub(
         r"(?is)^count\s*\(\s*\*\s*\)",
-        lambda _match: f"count(DISTINCT {cursor})",
+        lambda _match: f"count(DISTINCT {distinct_cursor})",
         select_items[count_index],
         count=1,
     )
@@ -508,39 +508,80 @@ def build_grouped_chunk_query(
             return source
         return source + "\n" + ("AND " if has_where else "WHERE ") + " AND ".join(conditions)
 
+    aliases = _cursor_aliases(expressions)
+    key_aliases = (
+        ["__pg_cursor"]
+        if len(expressions) == 1
+        else [f"__pg_cursor_{index}" for index in range(1, len(expressions) + 1)]
+    )
     key_conditions: list[str] = []
     parameters: list[Any] = []
     if last_value is not None:
-        key_conditions.append(f"{cursor} > %s")
-        parameters.append(last_value)
+        if len(expressions) == 1 and not isinstance(last_value, (tuple, list)):
+            last_values = (last_value,)
+        else:
+            try:
+                last_values = tuple(last_value)
+            except TypeError as error:
+                raise QueryBuildError(
+                    "Составной SQL-курсор требует список значений для продолжения."
+                ) from error
+        if len(last_values) != len(expressions):
+            raise QueryBuildError(
+                "Количество значений не совпадает с количеством колонок курсора."
+            )
+        if any(value is None for value in last_values):
+            raise QueryBuildError("Все значения SQL-курсора должны быть NOT NULL.")
+        if len(expressions) == 1:
+            key_conditions.append(f"{expressions[0]} > %s")
+        else:
+            placeholders = ", ".join(["%s"] * len(expressions))
+            key_conditions.append(f"({cursor_sql}) > ({placeholders})")
+        parameters.extend(last_values)
     range_clause, range_parameters = _range_clause(range_spec)
     if range_clause:
         key_conditions.append(range_clause)
         parameters.extend(range_parameters)
     key_source = add_conditions(from_and_where, key_conditions)
-    outer_source = add_conditions(
-        from_and_where,
-        [f"{cursor} IN (SELECT __pg_cursor FROM __pg_chunk_keys)"],
+    outer_condition = (
+        f"{expressions[0]} IN (SELECT __pg_cursor FROM __pg_chunk_keys)"
+        if len(expressions) == 1
+        else f"({cursor_sql}) IN (SELECT {', '.join(key_aliases)} FROM __pg_chunk_keys)"
     )
+    outer_source = add_conditions(from_and_where, [outer_condition])
     parameters.append(chunk_size)
+    if len(expressions) == 1:
+        chunk_key_sql = "max(__pg_cursor) AS __pg_chunk_key"
+        result_chunk_keys = "m.__pg_chunk_key"
+    else:
+        descending = ", ".join(f"{alias} DESC" for alias in key_aliases)
+        chunk_key_sql = ",\n        ".join(
+            f"(SELECT {alias} FROM __pg_chunk_keys "
+            f"ORDER BY {descending} LIMIT 1) AS __pg_chunk_key_{index}"
+            for index, alias in enumerate(key_aliases, start=1)
+        )
+        result_chunk_keys = ", ".join(
+            f"m.__pg_chunk_key_{index}" for index in range(1, len(expressions) + 1)
+        )
+    null_condition = " OR ".join(f"{alias} IS NULL" for alias in key_aliases)
 
     sql = f"""WITH __pg_chunk_keys AS MATERIALIZED (
-    SELECT {cursor} AS __pg_cursor
+    SELECT {aliases}
     {key_source}
-    GROUP BY {cursor}
-    ORDER BY {cursor}
+    GROUP BY {cursor_sql}
+    ORDER BY {cursor_sql}
     LIMIT %s
 ),
 __pg_chunk_metadata AS (
     SELECT
-        max(__pg_cursor) AS __pg_chunk_key,
+        {chunk_key_sql},
         count(*) AS __pg_chunk_key_count,
-        count(*) FILTER (WHERE __pg_cursor IS NULL) AS __pg_chunk_null_count
+        count(*) FILTER (WHERE {null_condition}) AS __pg_chunk_null_count
     FROM __pg_chunk_keys
 )
 SELECT
     r.*,
-    m.__pg_chunk_key,
+    {result_chunk_keys},
     m.__pg_chunk_key_count,
     m.__pg_chunk_null_count
 FROM __pg_chunk_metadata AS m
@@ -555,6 +596,7 @@ LEFT JOIN (
         group_indexes=source_group_indexes,
         count_index=count_index,
         result_column_count=len(select_items),
+        cursor_count=len(expressions),
     )
 
 

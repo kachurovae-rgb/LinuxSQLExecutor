@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import tkinter as tk
 import traceback
 from datetime import date, datetime
@@ -54,24 +55,26 @@ else:
 PROFILES_PATH = APP_DIR / "connections.json"
 PROGRESS_PATH = APP_DIR / "query_progress.json"
 GROUPED_STATE_PATH = APP_DIR / "query_grouped_progress.sqlite3"
+LAST_SESSION_PATH = APP_DIR / "last_session.json"
 STATE_VERSION = 4
+LAST_SESSION_VERSION = 1
 
 STRATEGY_HELP = """АВТО
-Утилита анализирует SQL и выбирает стратегию. Простая выборка с указанным SQL-курсором переводится в KEYSET. Одиночный COUNT(*) и поддерживаемый COUNT(выражение) обрабатываются через BASE_KEY при наличии SQL-курсора, в том числе составного; выражение не обязано совпадать с курсором. GROUP BY с одним COUNT(*), одним курсором и явно сопоставимыми групповыми полями автоматически разбивается через GROUPED. При одиночном курсоре также автоматически разбиваются SUM, AVG, MIN и MAX (в том числе несколько агрегатов одновременно), COUNT/SUM/AVG(DISTINCT ...) и SELECT DISTINCT: частичные результаты объединяются в локальной SQLite-базе. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение с фактической причиной.
+Утилита анализирует SQL и выбирает стратегию. Простая выборка с указанным SQL-курсором переводится в KEYSET. Одиночный COUNT(*) и поддерживаемый COUNT(выражение) обрабатываются через BASE_KEY при наличии SQL-курсора, в том числе составного; выражение не обязано совпадать с курсором. GROUP BY с одним COUNT(*), одиночным или составным курсором и явно сопоставимыми групповыми полями автоматически разбивается через GROUPED. При одиночном или составном курсоре также автоматически разбиваются SUM, AVG, MIN и MAX (в том числе несколько агрегатов одновременно), COUNT/SUM/AVG(DISTINCT ...) и SELECT DISTINCT: частичные результаты объединяются в локальной SQLite-базе. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение с фактической причиной.
 
 KEYSET — построчная выборка по уникальному курсору
 В исходный запрос добавляется продолжение после последнего сохранённого значения или комбинации значений, сортировка по всем колонкам курсора и ограничение блока. Флажок «Составной SQL-курсор» открывает вторую колонку и кнопку «+» для добавления любого числа дополнительных колонок. Все поля изначально пустые, типы значений определяются автоматически из результата PostgreSQL. Колонки должны быть NOT NULL и сортируемыми, а их комбинация — уникальной на границе блока. Дополнительная строка проверяет границу: при неуникальности прогресс не меняется.
 
 BASE_KEY — уникальные базовые ключи
-Все колонки курсора группируются и сортируются в указанном порядке. Для исходного COUNT(*) результатом является количество уникальных значений или комбинаций. COUNT(выражение) поддерживается с одиночным и составным курсором, выражение может не совпадать с курсором: на каждый ключ добавляется 1 при не NULL значении и 0 при NULL. Дубли JOIN не увеличивают результат. COUNT/SUM/AVG(DISTINCT ...) в AUTO обрабатываются через AGGREGATE с одиночным курсором. Для исходной выборки сохраняется одна строка на комбинацию; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
+Все колонки курсора группируются и сортируются в указанном порядке. Для исходного COUNT(*) результатом является количество уникальных значений или комбинаций. COUNT(выражение) поддерживается с одиночным и составным курсором, выражение может не совпадать с курсором: на каждый ключ добавляется 1 при не NULL значении и 0 при NULL. Дубли JOIN не увеличивают результат. COUNT/SUM/AVG(DISTINCT ...) в AUTO обрабатываются через AGGREGATE с одиночным или составным курсором. Для исходной выборки сохраняется одна строка на комбинацию; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
 
 GROUPED — автоматическое блочное агрегирование COUNT(*)
-Применяется только в AUTO для GROUP BY с одним COUNT(*), одним SQL-курсором и групповыми полями, которые однозначно соответствуют GROUP BY. Сначала выбирается блок уникальных значений курсора, затем в каждой группе рассчитывается COUNT(DISTINCT <курсор>) только для них. Утилита сама суммирует одинаковые группы в локальной SQLite-базе и выдаёт обычный TSV. Как и в BASE_KEY, учитываются уникальные ключи базовой таблицы FROM: дубли JOIN не увеличивают результат. HAVING, ORDER BY, другие агрегаты, скрытые группировки и составной курсор остаются в SNAPSHOT либо переходят в AGGREGATE, если соответствуют его правилам.
+Применяется только в AUTO для GROUP BY с одним COUNT(*), одиночным или составным SQL-курсором и групповыми полями, которые однозначно соответствуют GROUP BY. Сначала выбирается блок уникальных значений или комбинаций курсора, затем в каждой группе рассчитывается COUNT(DISTINCT <курсор>) только для них; для составного курсора используется выражение-кортеж из всех колонок. Утилита сама суммирует одинаковые группы в локальной SQLite-базе и выдаёт обычный TSV. Как и в BASE_KEY, учитываются уникальные ключи базовой таблицы FROM: дубли JOIN не увеличивают результат. HAVING, ORDER BY, другие агрегаты и скрытые группировки остаются в SNAPSHOT либо переходят в AGGREGATE, если соответствуют его правилам.
 
 AGGREGATE и DISTINCT — автоматическое объединение частичных результатов
-В AUTO с одиночным SQL-курсором поддерживаются COUNT, SUM, AVG, MIN и MAX с GROUP BY и без него. В одном SELECT может быть несколько обычных агрегатов. Для AVG сохраняются частичные сумма и количество, поэтому итог не является средним от средних. SUM и COUNT складываются, MIN/MAX сравниваются между блоками. NULL обрабатывается по правилам SQL; пустой глобальный запрос возвращает COUNT=0 и NULL для SUM/AVG/MIN/MAX.
+В AUTO с одиночным или составным SQL-курсором поддерживаются COUNT, SUM, AVG, MIN и MAX с GROUP BY и без него. В одном SELECT может быть несколько обычных агрегатов. Для AVG сохраняются частичные сумма и количество, поэтому итог не является средним от средних. SUM и COUNT складываются, MIN/MAX сравниваются между блоками. NULL обрабатывается по правилам SQL; пустой глобальный запрос возвращает COUNT=0 и NULL для SUM/AVG/MIN/MAX.
 COUNT/SUM/AVG(DISTINCT выражение) поддерживаются как единственный агрегат в SELECT: одинаковые не NULL значения из разных блоков учитываются один раз. SELECT DISTINCT собирает полные строки и удаляет повторы между блоками. Промежуточные значения и курсор сохраняются в SQLite одной транзакцией, поэтому повтор или продолжение после сбоя не дублирует результат. После успеха служебная база удаляется, а пользователь получает обычный TSV без ручной постобработки.
-Для этих стратегий нужен одиночный сортируемый NOT NULL курсор. ORDER BY, HAVING, FILTER, OVER, UNION, LIMIT/OFFSET и неподдерживаемые агрегаты остаются в SNAPSHOT. Размер блока ограничивает число уникальных значений курсора, но не число строк JOIN на одно значение.
+Для этих стратегий нужен один или несколько сортируемых NOT NULL курсоров; их комбинация должна быть уникальной. Составной курсор продолжается лексикографически по всем колонкам, а независимый диапазон применяется к каждому блоку. ORDER BY, HAVING, FILTER, OVER, UNION, LIMIT/OFFSET и неподдерживаемые агрегаты остаются в SNAPSHOT. Размер блока ограничивает число уникальных значений или комбинаций курсора, но не число строк JOIN на один ключ.
 
 CUSTOM_CHUNK — пользовательский шаблон блока
 Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Динамический составной курсор в этой стратегии не применяется: логику курсора задаёт автор шаблона.
@@ -80,7 +83,7 @@ SNAPSHOT — произвольный SQL одним проходом
 Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для неподдерживаемых агрегатов, оконных функций, UNION и других конструкций, которые нельзя безопасно переписать автоматически. Если включён диапазон значений, его условие добавляется к указанной колонке в основном SELECT; для UNION/INTERSECT/EXCEPT границы нужно внести вручную. Разбиения на блоки нет. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение с причиной выбора этой стратегии.
 
 ДИАПАЗОН ЗНАЧЕНИЙ
-Диапазон не зависит от колонок курсора. Пользователь указывает произвольную колонку, её тип и включённые начальную и/или конечную границы. При существующем WHERE добавляется AND, иначе — WHERE. В CUSTOM_CHUNK условие пишет автор шаблона, а :start_key и :end_key получают значения границ с выбранным типом."""
+Диапазон не зависит от колонок курсора. Пользователь указывает произвольную колонку, её тип и включённые начальную и/или конечную границы. При существующем WHERE добавляется AND, иначе — WHERE. В CUSTOM_CHUNK условие пишет автор шаблона, а :start_key и :end_key получают значения границ с выбранным типом. При смене типа диапазона оба поля границ очищаются, чтобы старое значение не было использовано с другим типом."""
 
 
 SQL_SPLITTING_HELP = """В режиме «Авто» утилита сама определяет, можно ли безопасно разбить запрос. Для большинства вариантов нужен SQL-курсор — сортируемая NOT NULL колонка или комбинация колонок, однозначно определяющая порядок записей.
@@ -92,13 +95,13 @@ COUNT(*) И COUNT(выражение)
 Одиночный COUNT разбивается по одиночному или составному курсору. Результат — число уникальных значений курсора базовой таблицы FROM: повторы, возникшие из-за JOIN, не увеличивают счётчик. Для COUNT(выражение) учитываются только не NULL значения; выражение может не совпадать с курсором.
 
 GROUP BY С COUNT(*)
-Запрос с одним COUNT(*) разбивается при одиночном курсоре, если все поля GROUP BY явно перечислены в SELECT. Частичные результаты одинаковых групп автоматически складываются.
+Запрос с одним COUNT(*) разбивается при одиночном или составном курсоре, если все поля GROUP BY явно перечислены в SELECT. Частичные результаты одинаковых групп автоматически складываются.
 
 SUM, AVG, MIN И MAX
-Поддерживаются запросы с GROUP BY и без него, в том числе несколько обычных агрегатов одновременно. Нужен одиночный курсор. Частичные суммы, количества, минимумы и максимумы объединяются автоматически; AVG вычисляется по общей сумме и общему количеству значений.
+Поддерживаются запросы с GROUP BY и без него, в том числе несколько обычных агрегатов одновременно. Нужен одиночный или составной курсор. Частичные суммы, количества, минимумы и максимумы объединяются автоматически; AVG вычисляется по общей сумме и общему количеству значений.
 
 DISTINCT
-SELECT DISTINCT разбивается по одиночному курсору, а повторяющиеся строки удаляются из итогового результата. Также поддерживается один COUNT, SUM или AVG с DISTINCT в SELECT: значение, встретившееся в разных блоках, учитывается один раз. Такой DISTINCT-агрегат должен быть единственным агрегатом запроса.
+SELECT DISTINCT разбивается по одиночному или составному курсору, а повторяющиеся строки удаляются из итогового результата. Также поддерживается один COUNT, SUM или AVG с DISTINCT в SELECT: значение, встретившееся в разных блоках, учитывается один раз. Такой DISTINCT-агрегат должен быть единственным агрегатом запроса.
 
 ПОЛЬЗОВАТЕЛЬСКИЙ ШАБЛОН
 В режиме CUSTOM_CHUNK опытный пользователь может описать собственное разбиение сложного SQL с параметрами :last_key и :chunk_size. Подробный шаблон доступен через кнопку «?» возле выбора режима.
@@ -106,7 +109,7 @@ SELECT DISTINCT разбивается по одиночному курсору,
 ЕСЛИ АВТОМАТИЧЕСКАЯ РАЗБИВКА НЕ ПОДДЕРЖИВАЕТСЯ
 Запрос выполняется одним проходом после предупреждения. Это относится, например, к WITH, оконным функциям, UNION и неподдерживаемым агрегатам. Для автоматических агрегатов и DISTINCT также не поддерживаются ORDER BY, HAVING, FILTER, OVER и LIMIT/OFFSET. В однопроходном режиме после ошибки запрос начинается заново.
 
-Для автоматически разбиваемых запросов можно дополнительно задать диапазон значений: его условие будет добавлено в каждый блок. Пользователь всегда получает обычный итоговый файл; ручная обработка промежуточных данных не требуется."""
+Для автоматически разбиваемых запросов можно дополнительно задать диапазон значений: его условие будет добавлено в каждый блок. При смене типа диапазона начальное и конечное значения очищаются. Пользователь всегда получает обычный итоговый файл; ручная обработка промежуточных данных не требуется."""
 
 
 STRATEGY_SHORT = {
@@ -707,11 +710,28 @@ def ensure_global_storage_group(database: sqlite3.Connection, layout: dict[str, 
     )
 
 
-def completion_report(blocks_completed: int, selected_records: int) -> str:
+def format_elapsed_time(elapsed_seconds: float) -> str:
+    total_seconds = max(0, int(elapsed_seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def completion_report(
+    blocks_completed: int, selected_records: int, elapsed_seconds: float
+) -> str:
     return (
         f"Выполнение завершено. Выполнено блоков: {blocks_completed}. "
-        f"Отобрано записей: {selected_records}"
+        f"Отобрано записей: {selected_records}. "
+        f"Запрос выполнен за: {format_elapsed_time(elapsed_seconds)}"
     )
+
+
+def timed_completion_report(
+    config: dict[str, Any], blocks_completed: int, selected_records: int
+) -> str:
+    elapsed_seconds = time.monotonic() - config["_started_monotonic"]
+    return completion_report(blocks_completed, selected_records, elapsed_seconds)
 
 
 def is_recovery_conflict(error: BaseException) -> bool:
@@ -753,6 +773,16 @@ def build_snapshot_warning(
             "При ошибке 40001 весь запрос начнётся заново."
         )
     return warning + "\n\nПродолжить?"
+
+
+def load_last_session() -> dict[str, Any]:
+    if not LAST_SESSION_PATH.exists():
+        return {}
+    with LAST_SESSION_PATH.open("r", encoding="utf-8") as stream:
+        value = json.load(stream)
+    if not isinstance(value, dict) or value.get("version") != LAST_SESSION_VERSION:
+        return {}
+    return value
 
 
 def load_profiles() -> dict[str, dict[str, Any]]:
@@ -1079,6 +1109,25 @@ class Application:
             self.profiles = {}
             self.profile_load_error = str(error)
 
+        try:
+            self.last_session = load_last_session()
+            self.session_load_error = ""
+        except Exception as error:
+            self.last_session = {}
+            self.session_load_error = str(error)
+
+        def session_text(key: str, default: str = "") -> str:
+            value = self.last_session.get(key, default)
+            return value if isinstance(value, str) else default
+
+        restored_cursors = self.last_session.get("cursor_expressions", [])
+        if not isinstance(restored_cursors, list) or not all(
+            isinstance(value, str) for value in restored_cursors
+        ):
+            restored_cursors = []
+        self.restored_cursor_expressions = restored_cursors
+        self.initial_sql = session_text("sql", self.DEFAULT_SQL)
+
         self.profile_var = tk.StringVar()
         self.profile_name_var = tk.StringVar()
         self.host_var = tk.StringVar(value="localhost")
@@ -1087,17 +1136,28 @@ class Application:
         self.sslmode_var = tk.StringVar(value="prefer")
         self.user_var = tk.StringVar()
         self.password_var = tk.StringVar()
-        self.chunk_var = tk.StringVar(value="5000")
-        self.delay_var = tk.StringVar(value="30")
-        self.retries_var = tk.StringVar(value="20")
-        self.mode_var = tk.StringVar(value="Авто")
-        self.cursor_var = tk.StringVar()
-        self.composite_cursor_var = tk.BooleanVar(value=False)
-        self.range_enabled_var = tk.BooleanVar(value=False)
-        self.range_column_var = tk.StringVar()
-        self.range_type_var = tk.StringVar(value="String")
-        self.start_after_var = tk.StringVar()
-        self.end_value_var = tk.StringVar()
+        self.chunk_var = tk.StringVar(value=session_text("chunk_size", "5000"))
+        self.delay_var = tk.StringVar(value=session_text("delay", "30"))
+        self.retries_var = tk.StringVar(value=session_text("max_retries", "20"))
+        restored_mode = session_text("mode", "Авто")
+        if restored_mode not in ("Авто", "KEYSET", "BASE_KEY", "CUSTOM_CHUNK", "SNAPSHOT"):
+            restored_mode = "Авто"
+        self.mode_var = tk.StringVar(value=restored_mode)
+        first_cursor = self.restored_cursor_expressions[0] if self.restored_cursor_expressions else ""
+        self.cursor_var = tk.StringVar(value=first_cursor)
+        self.composite_cursor_var = tk.BooleanVar(
+            value=self.last_session.get("composite_cursor") is True
+        )
+        self.range_enabled_var = tk.BooleanVar(
+            value=self.last_session.get("range_enabled") is True
+        )
+        self.range_column_var = tk.StringVar(value=session_text("range_expression"))
+        restored_range_type = session_text("range_type", "String")
+        if restored_range_type not in ("String", "Number", "Date"):
+            restored_range_type = "String"
+        self.range_type_var = tk.StringVar(value=restored_range_type)
+        self.start_after_var = tk.StringVar(value=session_text("start_after"))
+        self.end_value_var = tk.StringVar(value=session_text("end_key"))
         self.strategy_description_var = tk.StringVar(
             value="Автоматический анализ SQL и выбор безопасной стратегии."
         )
@@ -1106,6 +1166,12 @@ class Application:
         self.connection_status_var = tk.StringVar(value="Не подключено")
 
         self._build_interface()
+        for value in self.restored_cursor_expressions[1:]:
+            self.add_cursor_component()
+            self.additional_cursor_rows[-1]["var"].set(value)
+        self.update_composite_cursor()
+        self.update_range_visibility()
+        self.update_strategy_description()
         self.refresh_profile_list()
         self.refresh_action_states()
         self.poll_job = self.root.after(100, self.poll_events)
@@ -1115,6 +1181,16 @@ class Application:
                 200,
                 lambda: messagebox.showerror(
                     "Ошибка профилей", self.profile_load_error, parent=self.root
+                ),
+            )
+        if self.session_load_error:
+            self.root.after(
+                200,
+                lambda: messagebox.showwarning(
+                    "Восстановление последнего запроса",
+                    "Не удалось прочитать сохранённые параметры. "
+                    f"Будут использованы значения по умолчанию.\n{self.session_load_error}",
+                    parent=self.root,
                 ),
             )
 
@@ -1247,7 +1323,7 @@ class Application:
             sql_frame, height=14, wrap="none", undo=True, font=("TkFixedFont", 10)
         )
         self.sql_text.pack(fill="both", expand=True)
-        self.sql_text.insert("1.0", self.DEFAULT_SQL)
+        self.sql_text.insert("1.0", self.initial_sql)
 
         lower_frame = ttk.Frame(panes)
         panes.add(lower_frame, weight=3)
@@ -1393,7 +1469,7 @@ class Application:
             "write", lambda *_args: self.update_range_visibility()
         )
         self.range_type_var.trace_add(
-            "write", lambda *_args: self.update_range_placeholders()
+            "write", lambda *_args: self.on_range_type_change()
         )
         self.add_cursor_button.grid_remove()
         self.range_body.grid_remove()
@@ -1419,6 +1495,10 @@ class Application:
 
         log_frame = ttk.LabelFrame(lower_frame, text="Ход выполнения", padding=5)
         log_frame.pack(fill="both", expand=True)
+        self.clear_log_button = ttk.Button(
+            log_frame, text="Очистить", command=self.clear_log, width=12
+        )
+        self.clear_log_button.pack(anchor="e", pady=(0, 4))
         self.log_text = scrolledtext.ScrolledText(
             log_frame, height=7, state="disabled", wrap="word", font=("TkFixedFont", 9)
         )
@@ -1522,6 +1602,30 @@ class Application:
             row[key].destroy()
         self._layout_cursor_rows()
 
+    def save_last_session(self) -> None:
+        cursor_expressions = [self.cursor_var.get()]
+        cursor_expressions.extend(
+            row["var"].get() for row in self.additional_cursor_rows
+        )
+        atomic_write_json(
+            LAST_SESSION_PATH,
+            {
+                "version": LAST_SESSION_VERSION,
+                "sql": self.sql_text.get("1.0", "end-1c"),
+                "chunk_size": self.chunk_var.get(),
+                "delay": self.delay_var.get(),
+                "max_retries": self.retries_var.get(),
+                "mode": self.mode_var.get(),
+                "cursor_expressions": cursor_expressions,
+                "composite_cursor": self.composite_cursor_var.get(),
+                "range_enabled": self.range_enabled_var.get(),
+                "range_expression": self.range_column_var.get(),
+                "range_type": self.range_type_var.get(),
+                "start_after": self.start_entry.get_value(),
+                "end_key": self.end_entry.get_value(),
+            },
+        )
+
     def get_cursor_expressions(self) -> tuple[str, ...]:
         first = self.cursor_var.get().strip()
         if not self.composite_cursor_var.get():
@@ -1535,6 +1639,11 @@ class Application:
             self.range_body.grid()
         else:
             self.range_body.grid_remove()
+
+    def on_range_type_change(self) -> None:
+        self.start_after_var.set("")
+        self.end_value_var.set("")
+        self.update_range_placeholders()
 
     def update_range_placeholders(self) -> None:
         enabled = self.range_type_var.get() == "Date"
@@ -1574,6 +1683,9 @@ class Application:
             state="disabled" if self.running or self.connecting else "normal"
         )
         self.stop_button.configure(state="normal" if self.running else "disabled")
+        self.clear_log_button.configure(
+            state="disabled" if self.running else "normal"
+        )
 
     def toggle_connection_section(self) -> None:
         self.set_connection_section_collapsed(not self.connection_collapsed)
@@ -2132,6 +2244,13 @@ class Application:
         else:
             self.progress.stop()
 
+    def clear_log(self) -> None:
+        if self.running:
+            return
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
     def log(self, message: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_text.configure(state="normal")
@@ -2322,6 +2441,8 @@ class Application:
         saved_state: dict[str, Any] | None,
         resume: bool,
     ) -> None:
+        config = dict(config)
+        config["_started_monotonic"] = time.monotonic()
         strategy = config.get("strategy", "keyset")
         if strategy == "custom":
             self.execute_custom(config, saved_state, resume)
@@ -2595,7 +2716,7 @@ class Application:
                 else rows_written
             )
             PROGRESS_PATH.unlink(missing_ok=True)
-            self.emit("log", completion_report(blocks_completed, selected_records))
+            self.emit("log", timed_completion_report(config, blocks_completed, selected_records))
             self.emit("done", str(output_file))
 
         except Exception as error:
@@ -2637,6 +2758,7 @@ class Application:
                 "group_indexes": list(initial_chunk.group_indexes),
                 "count_index": initial_chunk.count_index,
                 "result_column_count": initial_chunk.result_column_count,
+                "cursor_count": initial_chunk.cursor_count,
             }
 
             if resume and saved_state is not None:
@@ -2653,6 +2775,8 @@ class Application:
                 database.execute("PRAGMA synchronous = FULL")
                 stored_identity = json.loads(grouped_metadata(database, "identity") or "null")
                 stored_layout = json.loads(grouped_metadata(database, "layout") or "null")
+                if isinstance(stored_layout, dict):
+                    stored_layout.setdefault("cursor_count", 1)
                 if stored_identity != identity or stored_layout != layout:
                     raise QueryBuildError(
                         "Локальная база агрегатов не соответствует текущему запросу."
@@ -2750,14 +2874,14 @@ class Application:
                 chunk = build_grouped_chunk_query(
                     query,
                     expressions,
-                    last_cursor[0] if last_cursor is not None else None,
+                    last_cursor,
                     chunk_size,
                     range_spec,
                 )
                 cursor_label = (
                     "начало"
                     if last_cursor is None
-                    else format_cell(last_cursor[0])
+                    else ", ".join(format_cell(value) for value in last_cursor)
                 )
                 self.emit(
                     "status",
@@ -2793,7 +2917,7 @@ class Application:
                     raise
 
                 retries = 0
-                expected_columns = chunk.result_column_count + 4
+                expected_columns = chunk.result_column_count + 3 + chunk.cursor_count
                 if description is None or len(description) != expected_columns:
                     raise QueryBuildError(
                         "GROUPED: PostgreSQL вернул неожиданную структуру результата."
@@ -2813,9 +2937,11 @@ class Application:
                     raise QueryBuildError("GROUPED: состав колонок изменился между блоками.")
 
                 present_index = chunk.result_column_count
-                key_index = present_index + 1
-                key_count_index = present_index + 2
-                null_count_index = present_index + 3
+                key_indexes = tuple(
+                    range(present_index + 1, present_index + 1 + chunk.cursor_count)
+                )
+                key_count_index = present_index + 1 + chunk.cursor_count
+                null_count_index = key_count_index + 1
                 if not rows:
                     raise QueryBuildError("GROUPED: блок не вернул служебные метаданные.")
                 key_count = int(rows[0][key_count_index] or 0)
@@ -2844,12 +2970,12 @@ class Application:
                             "GROUPED: выбранные ключи не вернули частичные агрегаты."
                         )
                     block_rows = rows
-                    new_cursor = rows[-1][key_index]
-                    if new_cursor is None:
+                    new_cursor = tuple(rows[-1][index] for index in key_indexes)
+                    if any(value is None for value in new_cursor):
                         raise QueryBuildError("GROUPED: служебный курсор равен NULL.")
                     if last_cursor is not None:
                         try:
-                            cursor_not_advanced = new_cursor <= last_cursor[0]
+                            cursor_not_advanced = new_cursor <= last_cursor
                         except TypeError as error:
                             raise QueryBuildError(
                                 "GROUPED: тип нового курсора не поддерживает сравнение."
@@ -2858,7 +2984,10 @@ class Application:
                             raise QueryBuildError(
                                 "GROUPED: новый курсор не продвигается вперёд."
                             )
-                    if any(row[key_index] != new_cursor for row in rows):
+                    if any(
+                        tuple(row[index] for index in key_indexes) != new_cursor
+                        for row in rows
+                    ):
                         raise QueryBuildError("GROUPED: курсор различается внутри блока.")
 
                 block_count = sum(int(row[chunk.count_index]) for row in block_rows)
@@ -2904,7 +3033,7 @@ class Application:
                             )
 
                     if not finished:
-                        last_cursor = (new_cursor,)
+                        last_cursor = new_cursor
                     keys_processed += key_count
                     total_count += block_count
                     blocks_completed += 1
@@ -2947,7 +3076,7 @@ class Application:
             database.close()
             database = None
             GROUPED_STATE_PATH.unlink(missing_ok=True)
-            self.emit("log", completion_report(blocks_completed, total_count))
+            self.emit("log", timed_completion_report(config, blocks_completed, total_count))
             self.emit("done", str(output_file))
         except Exception as error:
             details = exception_details(error)
@@ -3010,6 +3139,8 @@ class Application:
                 database.execute("PRAGMA synchronous = FULL")
                 stored_identity = json.loads(grouped_metadata(database, "identity") or "null")
                 stored_layout = json.loads(grouped_metadata(database, "layout") or "null")
+                if isinstance(stored_layout, dict):
+                    stored_layout.setdefault("cursor_count", 1)
                 if stored_identity != identity or stored_layout != layout:
                     raise QueryBuildError(
                         "Локальная база результатов не соответствует текущему запросу."
@@ -3113,14 +3244,14 @@ class Application:
                 chunk: AggregateChunkQuery = builder(
                     query,
                     expressions,
-                    last_cursor[0] if last_cursor is not None else None,
+                    last_cursor,
                     chunk_size,
                     range_spec,
                 )
                 cursor_label = (
                     "начало"
                     if last_cursor is None
-                    else format_cell(last_cursor[0])
+                    else ", ".join(format_cell(value) for value in last_cursor)
                 )
                 self.emit(
                     "status",
@@ -3156,15 +3287,17 @@ class Application:
                     raise
 
                 retries = 0
-                expected_columns = chunk.partial_column_count + 4
+                expected_columns = chunk.partial_column_count + 3 + chunk.cursor_count
                 if description is None or len(description) != expected_columns:
                     raise QueryBuildError(
                         f"{strategy.upper()}: PostgreSQL вернул неожиданную структуру результата."
                     )
                 present_index = chunk.partial_column_count
-                key_index = present_index + 1
-                key_count_index = present_index + 2
-                null_count_index = present_index + 3
+                key_indexes = tuple(
+                    range(present_index + 1, present_index + 1 + chunk.cursor_count)
+                )
+                key_count_index = present_index + 1 + chunk.cursor_count
+                null_count_index = key_count_index + 1
                 if not rows:
                     raise QueryBuildError(
                         f"{strategy.upper()}: блок не вернул служебные метаданные."
@@ -3208,14 +3341,14 @@ class Application:
                             f"{strategy.upper()}: выбранные ключи не вернули результат."
                         )
                     block_rows = rows
-                    new_cursor = rows[-1][key_index]
-                    if new_cursor is None:
+                    new_cursor = tuple(rows[-1][index] for index in key_indexes)
+                    if any(value is None for value in new_cursor):
                         raise QueryBuildError(
                             f"{strategy.upper()}: служебный курсор равен NULL."
                         )
                     if last_cursor is not None:
                         try:
-                            cursor_not_advanced = new_cursor <= last_cursor[0]
+                            cursor_not_advanced = new_cursor <= last_cursor
                         except TypeError as error:
                             raise QueryBuildError(
                                 f"{strategy.upper()}: тип нового курсора не поддерживает сравнение."
@@ -3224,7 +3357,10 @@ class Application:
                             raise QueryBuildError(
                                 f"{strategy.upper()}: новый курсор не продвигается вперёд."
                             )
-                    if any(row[key_index] != new_cursor for row in rows):
+                    if any(
+                        tuple(row[index] for index in key_indexes) != new_cursor
+                        for row in rows
+                    ):
                         raise QueryBuildError(
                             f"{strategy.upper()}: курсор различается внутри блока."
                         )
@@ -3234,7 +3370,7 @@ class Application:
                         database, layout, block_rows, next_position
                     )
                     if not finished:
-                        last_cursor = (new_cursor,)
+                        last_cursor = new_cursor
                     keys_processed += key_count
                     blocks_completed += 1
                     total_count = storage_output_count(database, operation)
@@ -3276,7 +3412,7 @@ class Application:
             database.close()
             database = None
             GROUPED_STATE_PATH.unlink(missing_ok=True)
-            self.emit("log", completion_report(blocks_completed, total_count))
+            self.emit("log", timed_completion_report(config, blocks_completed, total_count))
             self.emit("done", str(output_file))
         except Exception as error:
             details = exception_details(error)
@@ -3469,7 +3605,7 @@ class Application:
                 return
             selected_records = total_count if aggregated else rows_written
             PROGRESS_PATH.unlink(missing_ok=True)
-            self.emit("log", completion_report(blocks_completed, selected_records))
+            self.emit("log", timed_completion_report(config, blocks_completed, selected_records))
             self.emit("done", str(output_file))
         except Exception as error:
             self.emit(
@@ -3553,7 +3689,7 @@ class Application:
             if stopped or self.stop_event.is_set():
                 self.emit("stopped", str(output_file))
                 return
-            self.emit("log", completion_report(blocks_completed, rows_written))
+            self.emit("log", timed_completion_report(config, blocks_completed, rows_written))
             self.emit("done", str(output_file))
         except Exception as error:
             self.emit(
@@ -3573,6 +3709,17 @@ class Application:
             parent=self.root,
         ):
             return
+
+        try:
+            self.save_last_session()
+        except Exception as error:
+            if not messagebox.askyesno(
+                "Ошибка сохранения",
+                "Не удалось сохранить последний SQL и параметры выполнения.\n"
+                f"{error}\n\nЗакрыть утилиту без сохранения?",
+                parent=self.root,
+            ):
+                return
 
         self.closing = True
         self.stop_event.set()
