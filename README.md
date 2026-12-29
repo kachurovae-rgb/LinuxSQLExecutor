@@ -23,7 +23,13 @@ sha256sum -c PgIterativeGui.sha256
 
 Результаты, профили и checkpoint создаются рядом с исполняемым файлом, поэтому у пользователя должно быть право записи в эту папку.
 
-## 2. Запуск из исходников
+## 2. Сборка через GitHub Actions
+
+1. Откройте **Actions → Build portable for Astra Linux 1.8 → Run workflow**.
+2. Workflow установит build-зависимости, соберёт onefile-исполняемый файл, запустит тесты и сформирует SHA-256.
+3. После успеха скачайте артефакт. Срок хранения в workflow — 14 дней.
+
+## 3. Запуск из исходников
 
 Требуются Linux, Python 3 с Tkinter и зависимость `psycopg[binary]`.
 
@@ -36,10 +42,3 @@ python -m pip install -r requirements.txt
 ```
 
 Если Tkinter отсутствует, в системе нужен пакет `python3-tk`. На машине без административных прав используйте portable-сборку.
-
-## 3. Сборка через GitHub Actions
-
-1. Создайте репозиторий и загрузите в его корень `.github/` и `pg_iterative_gui/`.
-2. Откройте **Actions → Build portable for Astra Linux 1.8 → Run workflow**.
-3. Workflow установит build-зависимости, соберёт onefile-исполняемый файл, запустит тесты и сформирует SHA-256.
-4. После успеха скачайте артефакт. Срок хранения в workflow — 14 дней.
