@@ -16,6 +16,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 import pg_iterative_gui as gui
+from aggregate_query import build_aggregate_chunk_query, build_distinct_chunk_query
 from query_engine import (
     QueryBuildError,
     RangeSpec,
@@ -104,6 +105,94 @@ class FakeCursor:
                 SimpleNamespace(name="__pg_chunk_null_count"),
             ]
             return
+        if self.connection.mode in {
+            "aggregate_grouped",
+            "aggregate_global",
+            "aggregate_distinct",
+            "distinct_rows",
+        }:
+            limit = parameters[-1]
+            start = int(parameters[0]) if len(parameters) > 1 else -1
+            failure = self.connection.failure
+            if failure and start == failure[0] and not self.connection.failed:
+                self.connection.failed = True
+                raise FakeDatabaseError("Simulated database error", failure[1])
+            keys = list(dict.fromkeys(
+                value[0] for value in self.connection.source
+                if value[0] is None or value[0] > start
+            ))[:limit]
+            null_count = sum(key is None for key in keys)
+            chunk_key = max(keys) if keys and not null_count else None
+            mode = self.connection.mode
+            partial_rows: list[tuple] = []
+            if keys and mode == "aggregate_grouped":
+                groups: dict[object, list] = {}
+                for key in keys:
+                    matching = [v for v in self.connection.source if v[0] == key]
+                    group, value = matching[0][1], matching[0][2]
+                    groups.setdefault(group, []).append(value)
+                for group, values in groups.items():
+                    present_values = [value for value in values if value is not None]
+                    total = sum(present_values) if present_values else None
+                    partial_rows.append(
+                        (
+                            group,
+                            total,
+                            total,
+                            len(present_values),
+                            min(present_values) if present_values else None,
+                            max(present_values) if present_values else None,
+                        )
+                    )
+            elif keys and mode == "aggregate_global":
+                values = []
+                for key in keys:
+                    matching = [v for v in self.connection.source if v[0] == key]
+                    if matching[0][1] is not None:
+                        values.append(matching[0][1])
+                total = sum(values) if values else None
+                partial_rows.append((total, total, len(values)))
+            elif keys and mode == "aggregate_distinct":
+                pairs = []
+                for key in keys:
+                    matching = [v for v in self.connection.source if v[0] == key]
+                    pair = (matching[0][1], matching[0][2])
+                    if pair not in pairs:
+                        pairs.append(pair)
+                partial_rows.extend(pairs)
+            elif keys and mode == "distinct_rows":
+                pairs = []
+                for key in keys:
+                    for value in self.connection.source:
+                        if value[0] == key:
+                            pair = (value[1], value[2])
+                            if pair not in pairs:
+                                pairs.append(pair)
+                partial_rows.extend(pairs)
+
+            partial_count = {
+                "aggregate_grouped": 6,
+                "aggregate_global": 3,
+                "aggregate_distinct": 2,
+                "distinct_rows": 2,
+            }[mode]
+            if not partial_rows:
+                self.rows = [
+                    (*([None] * partial_count), None, None, 0, 0)
+                ]
+            else:
+                self.rows = [
+                    (*row, True, chunk_key, len(keys), null_count)
+                    for row in partial_rows
+                ]
+            self.description = [
+                *(SimpleNamespace(name=f"value_{index}") for index in range(partial_count)),
+                SimpleNamespace(name="__pg_result_present"),
+                SimpleNamespace(name="__pg_chunk_key"),
+                SimpleNamespace(name="__pg_chunk_key_count"),
+                SimpleNamespace(name="__pg_chunk_null_count"),
+            ]
+            return
         if self.connection.mode == "composite":
             limit = parameters[-1]
             last = tuple(parameters[:-1]) if len(parameters) > 1 else None
@@ -165,11 +254,13 @@ class FakeConnection:
         failure: tuple[int, str] | None = None,
         source=None,
         mode: str = "select",
+        query_mode: str | None = None,
     ) -> None:
         self.failure = failure
         self.failed = False
         self.source = source if source is not None else list(range(5))
         self.mode = mode
+        self.query_mode = query_mode
         self.closed = False
         self.cancel_calls = 0
         self.close_calls = 0
@@ -341,6 +432,69 @@ class QueryBuilderTests(unittest.TestCase):
         )
         self.assertEqual(choice.strategy, "base_key")
 
+    def test_auto_chooses_base_key_for_count_of_cursor_column(self) -> None:
+        query = (
+            "SELECT count(t.id) AS total FROM tran t "
+            "JOIN doer d ON d.tranid = t.id"
+        )
+        choice = choose_strategy(query, "t.id", 5000)
+        chunk = build_keyset_query(
+            query,
+            "base_key",
+            ("t.id",),
+            None,
+            5000,
+        )
+        self.assertEqual(choice.strategy, "base_key")
+        self.assertTrue(chunk.source_is_count)
+        self.assertIn("SELECT t.id AS __pg_cursor", chunk.sql)
+        self.assertNotIn("count(t.id)", chunk.sql.lower())
+        self.assertIn("GROUP BY t.id ORDER BY t.id LIMIT %s", chunk.sql)
+
+    def test_auto_chooses_base_key_for_count_of_non_cursor_column(self) -> None:
+        query = "SELECT count(t.regtime) AS total FROM tran t"
+        choice = choose_strategy(query, "t.id", 5000)
+        chunk = build_keyset_query(
+            query,
+            "base_key",
+            ("t.id",),
+            None,
+            5000,
+        )
+        self.assertEqual(choice.strategy, "base_key")
+        self.assertTrue(chunk.source_is_count)
+        self.assertIn("SELECT t.id AS __pg_cursor", chunk.sql)
+        self.assertIn(
+            "CASE WHEN COUNT(t.regtime) > 0 THEN 1 ELSE 0 END AS __pg_count",
+            chunk.sql,
+        )
+        self.assertIn("GROUP BY t.id ORDER BY t.id LIMIT %s", chunk.sql)
+
+    def test_auto_chooses_base_key_for_count_with_composite_cursor(self) -> None:
+        query = "SELECT count(d.regtime) FROM doer d"
+        cursors = ("d.tranid", "d.seq")
+        choice = choose_strategy(query, cursors, 5000)
+        chunk = build_keyset_query(query, "base_key", cursors, None, 5000)
+        self.assertEqual(choice.strategy, "base_key")
+        self.assertTrue(chunk.source_is_count)
+        self.assertIn(
+            "SELECT d.tranid AS __pg_cursor_1, d.seq AS __pg_cursor_2",
+            chunk.sql,
+        )
+        self.assertIn(
+            "CASE WHEN COUNT(d.regtime) > 0 THEN 1 ELSE 0 END AS __pg_count",
+            chunk.sql,
+        )
+        self.assertIn(
+            "GROUP BY d.tranid, d.seq ORDER BY d.tranid, d.seq LIMIT %s",
+            chunk.sql,
+        )
+
+    def test_count_column_without_cursor_uses_snapshot(self) -> None:
+        choice = choose_strategy("SELECT count(t.regtime) FROM tran t", (), 5000)
+        self.assertEqual(choice.strategy, "snapshot")
+        self.assertIn("SQL-курсора", choice.reason)
+
     def test_auto_chooses_base_key_for_count(self) -> None:
         choice = choose_strategy("SELECT count(*) FROM tran t", "t.id", 100)
         self.assertEqual(choice.strategy, "base_key")
@@ -444,15 +598,96 @@ class QueryBuilderTests(unittest.TestCase):
         choice = choose_strategy("WITH q AS (SELECT 1) SELECT * FROM q", "id", 100)
         self.assertEqual(choice.strategy, "snapshot")
 
-    def test_count_column_warning_does_not_blame_group_by(self) -> None:
+    def test_count_distinct_uses_aggregate_storage_without_group_by_warning(self) -> None:
+        query = "SELECT count(DISTINCT t.regtime) FROM tran_2026_12_24 t"
+        choice = choose_strategy(query, "t.id", 100)
+        chunk = build_aggregate_chunk_query(query, ("t.id",), None, 100)
+        self.assertEqual(choice.strategy, "aggregate")
+        self.assertNotIn("GROUP BY", choice.reason)
+        self.assertTrue(chunk.aggregates[0].distinct)
+        self.assertIn("SELECT DISTINCT ON (t.id)", chunk.sql)
+        self.assertIn("GROUP BY __pg_value_0", chunk.sql)
+
+    def test_auto_chooses_aggregate_for_multiple_grouped_aggregates(self) -> None:
+        query = (
+            "SELECT o.status, sum(o.amount) AS total, avg(o.amount) AS mean, "
+            "min(o.amount), max(o.amount) FROM orders o GROUP BY o.status"
+        )
+        choice = choose_strategy(query, "o.id", 5000)
+        chunk = build_aggregate_chunk_query(query, ("o.id",), None, 5000)
+        self.assertEqual(choice.strategy, "aggregate")
+        self.assertEqual(chunk.group_indexes, (0,))
+        self.assertEqual(
+            [spec.function for spec in chunk.aggregates],
+            ["sum", "avg", "min", "max"],
+        )
+        self.assertEqual(chunk.column_names, ("status", "total", "mean", "min", "max"))
+        self.assertIn("SELECT DISTINCT ON (o.id)", chunk.sql)
+        self.assertIn("sum(__pg_value_0)", chunk.sql)
+        self.assertIn("sum(__pg_value_1)", chunk.sql)
+        self.assertIn("count(__pg_value_1)", chunk.sql)
+        self.assertIn("min(__pg_value_2)", chunk.sql)
+        self.assertIn("max(__pg_value_3)", chunk.sql)
+        self.assertIn("GROUP BY __pg_group_0", chunk.sql)
+
+    def test_auto_chooses_aggregate_for_global_sum_and_avg(self) -> None:
+        query = "SELECT sum(t.amount), avg(t.amount) FROM tran t"
+        choice = choose_strategy(query, "t.id", 1000)
+        chunk = build_aggregate_chunk_query(query, ("t.id",), None, 1000)
+        self.assertEqual(choice.strategy, "aggregate")
+        self.assertEqual(chunk.group_indexes, ())
+        self.assertEqual(chunk.partial_column_count, 3)
+        self.assertEqual(chunk.column_names, ("sum", "avg"))
+
+    def test_distinct_sum_and_avg_choose_aggregate_storage(self) -> None:
+        for function in ("count", "sum", "avg"):
+            with self.subTest(function=function):
+                query = f"SELECT {function}(DISTINCT d.partyid) FROM doer d"
+                choice = choose_strategy(query, "d.seq", 1000)
+                chunk = build_aggregate_chunk_query(query, ("d.seq",), None, 1000)
+                self.assertEqual(choice.strategy, "aggregate")
+                self.assertTrue(chunk.aggregates[0].distinct)
+                self.assertEqual(chunk.aggregates[0].function, function)
+
+    def test_select_distinct_uses_sqlite_row_deduplication(self) -> None:
+        query = "SELECT DISTINCT d.partyid, d.role FROM doer d"
+        choice = choose_strategy(query, "d.seq", 1000)
+        chunk = build_distinct_chunk_query(query, ("d.seq",), None, 1000)
+        self.assertEqual(choice.strategy, "distinct")
+        self.assertEqual(chunk.operation, "distinct_rows")
+        self.assertIn("SELECT DISTINCT d.partyid, d.role", chunk.sql)
+        self.assertEqual(chunk.column_names, ("partyid", "role"))
+
+    def test_unsupported_aggregate_warning_has_current_reason(self) -> None:
         choice = choose_strategy(
-            "SELECT count(t.regtime) FROM tran_2026_12_24 t",
-            "t.regtime",
-            100,
+            "SELECT string_agg(d.partyid, ',') FROM doer d",
+            "d.seq",
+            1000,
         )
         self.assertEqual(choice.strategy, "snapshot")
-        self.assertIn("COUNT(column)", choice.reason)
-        self.assertNotIn("GROUP BY", choice.reason)
+        self.assertIn("COUNT, SUM, AVG, MIN и MAX", choice.reason)
+        self.assertNotIn("только одиночный COUNT", choice.reason)
+
+    def test_unsupported_aggregate_snapshot_window_shows_actual_reason(self) -> None:
+        choice = choose_strategy(
+            "SELECT string_agg(d.partyid, ',') FROM doer d",
+            "d.seq",
+            1000,
+        )
+        warning = gui.build_snapshot_warning(
+            "SELECT string_agg(d.partyid, ',') FROM doer d",
+            choice.reason,
+            False,
+        )
+        self.assertIn("Внимание! Запрос будет выполнен одним проходом.", warning)
+        self.assertIn("COUNT, SUM, AVG, MIN и MAX", warning)
+        self.assertNotIn("только одиночный COUNT", warning)
+        self.assertNotIn("COUNT(*) без использования SQL-индекса", warning)
+
+    def test_sum_without_cursor_uses_snapshot(self) -> None:
+        choice = choose_strategy("SELECT sum(t.amount) FROM tran t", (), 1000)
+        self.assertEqual(choice.strategy, "snapshot")
+        self.assertIn("SQL-курсора", choice.reason)
 
     def test_snapshot_applies_date_range_after_trailing_comment(self) -> None:
         query = (
@@ -825,6 +1060,42 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.app.start_after_var.get(), "")
         self.assertEqual(self.app.end_value_var.get(), "")
 
+    def test_sql_splitting_help_button_opens_general_help(self) -> None:
+        self.assertEqual(self.app.sql_help_button.winfo_manager(), "pack")
+        self.assertEqual(
+            str(self.app.sql_help_button.cget("text")), "Справка по разбивке SQL"
+        )
+        self.app.sql_help_button.invoke()
+        dialog = next(
+            widget
+            for widget in reversed(self.root.winfo_children())
+            if isinstance(widget, gui.tk.Toplevel)
+        )
+        self.assertEqual(dialog.title(), "Какие запросы разбиваются на блоки")
+        def descendants(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        help_text = next(
+            widget
+            for widget in descendants(dialog)
+            if isinstance(widget, gui.tk.Text)
+        )
+        content = help_text.get("1.0", "end-1c")
+        for expected in (
+            "ОБЫЧНАЯ ВЫБОРКА",
+            "COUNT(*) И COUNT(выражение)",
+            "GROUP BY С COUNT(*)",
+            "SUM, AVG, MIN И MAX",
+            "DISTINCT",
+            "ПОЛЬЗОВАТЕЛЬСКИЙ ШАБЛОН",
+            "ЕСЛИ АВТОМАТИЧЕСКАЯ РАЗБИВКА НЕ ПОДДЕРЖИВАЕТСЯ",
+        ):
+            self.assertIn(expected, content)
+        self.assertLess(len(content), 4000)
+        dialog.destroy()
+
     def test_composite_cursor_adds_and_removes_blank_columns(self) -> None:
         app = self.app
         self.assertEqual(len(app.additional_cursor_rows), 0)
@@ -962,16 +1233,47 @@ class ExecutionTests(unittest.TestCase):
 
     @staticmethod
     def config(mode: str = "select") -> dict:
-        query = (
-            "SELECT count(*) FROM test"
-            if mode == "count"
-            else "SELECT day, count(*) FROM test GROUP BY day"
-            if mode == "grouped"
-            else "WITH q AS (SELECT 1) SELECT * FROM q"
-            if mode == "snapshot"
-            else "SELECT :last_key, :chunk_size"
-            if mode == "custom"
-            else "SELECT id FROM test ORDER BY id"
+        distinct_aggregates = {"count_distinct", "sum_distinct", "avg_distinct"}
+        aggregate_modes = {
+            "aggregate_grouped",
+            "aggregate_global",
+            *distinct_aggregates,
+        }
+        if mode in distinct_aggregates:
+            function = mode.split("_")[0]
+            query = (
+                f"SELECT day, {function}(DISTINCT value) AS result "
+                "FROM test GROUP BY day"
+            )
+        else:
+            query = (
+                "SELECT count(*) FROM test"
+                if mode == "count"
+                else "SELECT count(value) FROM test"
+                if mode == "count_values"
+                else "SELECT day, count(*) FROM test GROUP BY day"
+                if mode == "grouped"
+                else "SELECT day, sum(value) AS total, avg(value) AS mean, "
+                "min(value) AS low, max(value) AS high FROM test GROUP BY day"
+                if mode == "aggregate_grouped"
+                else "SELECT sum(value) AS total, avg(value) AS mean FROM test"
+                if mode == "aggregate_global"
+                else "SELECT DISTINCT day, value FROM test"
+                if mode == "distinct_rows"
+                else "WITH q AS (SELECT 1) SELECT * FROM q"
+                if mode == "snapshot"
+                else "SELECT :last_key, :chunk_size"
+                if mode == "custom"
+                else "SELECT id FROM test ORDER BY id"
+            )
+        strategy = (
+            "base_key" if mode in ("count", "count_values")
+            else "grouped" if mode == "grouped"
+            else "aggregate" if mode in aggregate_modes
+            else "distinct" if mode == "distinct_rows"
+            else "snapshot" if mode == "snapshot"
+            else "custom" if mode == "custom"
+            else "keyset"
         )
         identity = {
             "sql": query,
@@ -993,20 +1295,8 @@ class ExecutionTests(unittest.TestCase):
             "chunk_size": 2,
             "delay": 0,
             "max_retries": 1,
-            "requested_mode": (
-                "base_key" if mode == "count"
-                else "grouped" if mode == "grouped"
-                else "snapshot" if mode == "snapshot"
-                else "custom" if mode == "custom"
-                else "keyset"
-            ),
-            "strategy": (
-                "base_key" if mode == "count"
-                else "grouped" if mode == "grouped"
-                else "snapshot" if mode == "snapshot"
-                else "custom" if mode == "custom"
-                else "keyset"
-            ),
+            "requested_mode": strategy,
+            "strategy": strategy,
             "cursor_expression": "id",
             "start_after": "",
         }
@@ -1021,7 +1311,13 @@ class ExecutionTests(unittest.TestCase):
         with patch.object(gui, "APP_DIR", self.directory), patch.object(
             gui, "PROGRESS_PATH", self.progress
         ), patch.object(gui, "GROUPED_STATE_PATH", self.grouped_state):
-            query_mode = "count" if connection.mode == "base_count" else connection.mode
+            query_mode = connection.query_mode or (
+                "count"
+                if connection.mode == "base_count"
+                else "count_values"
+                if connection.mode == "count"
+                else connection.mode
+            )
             app.execute_query(self.config(query_mode), saved_state, resume)
         events = []
         while not app.events.empty():
@@ -1211,6 +1507,18 @@ class ExecutionTests(unittest.TestCase):
             logs,
         )
 
+    def test_base_key_count_column_sums_non_null_values_once_per_key(self) -> None:
+        connection = FakeConnection(
+            source=[(1, 1), (2, 0), (3, 1), (4, 1)],
+            mode="count",
+        )
+        events, files = self.run_query(connection)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["count(*)", "3"],
+        )
+
     def test_count_checkpoint_resume_keeps_accumulated_total(self) -> None:
         connection = FakeConnection(
             failure=(2, "42703"),
@@ -1339,6 +1647,187 @@ class ExecutionTests(unittest.TestCase):
         state = json.loads(self.progress.read_text(encoding="utf-8"))
         self.assertIsNone(state["last_cursor"])
         self.assertEqual(state["total_count"], 0)
+
+    @staticmethod
+    def storage_aggregate_source() -> list[tuple]:
+        return [
+            (1, date(2026, 12, 20), Decimal("10.50")),
+            (2, date(2026, 12, 20), Decimal("20.00")),
+            (3, date(2026, 12, 20), None),
+            (4, date(2026, 12, 21), Decimal("5.25")),
+            (5, date(2026, 12, 21), Decimal("7.75")),
+            (6, date(2026, 12, 22), None),
+        ]
+
+    def assert_storage_aggregate_result(self, events, files) -> None:
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            [
+                "day\ttotal\tmean\tlow\thigh",
+                "2026-12-20\t30.50\t15.25\t10.50\t20.00",
+                "2026-12-21\t13.00\t6.50\t5.25\t7.75",
+                "2026-12-22\tNULL\tNULL\tNULL\tNULL",
+            ],
+        )
+        self.assertFalse(self.progress.exists())
+        self.assertFalse(self.grouped_state.exists())
+
+    def test_grouped_sum_avg_min_max_merge_between_blocks(self) -> None:
+        events, files = self.run_query(
+            FakeConnection(source=self.storage_aggregate_source(), mode="aggregate_grouped")
+        )
+        self.assert_storage_aggregate_result(events, files)
+
+    def test_grouped_aggregate_checkpoint_resume_does_not_double_sums(self) -> None:
+        initial = FakeConnection(
+            failure=(2, "42703"),
+            source=self.storage_aggregate_source(),
+            mode="aggregate_grouped",
+        )
+        events, files = self.run_query(initial)
+        self.assertIn("error", [name for name, _payload in events], events)
+        self.assertTrue(self.progress.exists())
+        self.assertTrue(self.grouped_state.exists())
+        state = json.loads(self.progress.read_text(encoding="utf-8"))
+
+        resumed = FakeConnection(
+            source=self.storage_aggregate_source(), mode="aggregate_grouped"
+        )
+        events, files = self.run_query(resumed, state, resume=True)
+        self.assert_storage_aggregate_result(events, files)
+
+    def test_global_aggregate_empty_input_returns_one_null_row(self) -> None:
+        events, files = self.run_query(
+            FakeConnection(source=[], mode="aggregate_global")
+        )
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["total\tmean", "NULL\tNULL"],
+        )
+
+    def test_global_aggregate_recovery_conflict_keeps_exact_total(self) -> None:
+        connection = FakeConnection(
+            failure=(2, "40001"),
+            source=[(1, 10), (2, 20), (3, 30)],
+            mode="aggregate_global",
+        )
+        events, files = self.run_query(connection)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["total\tmean", "60\t20"],
+        )
+        logs = [payload for name, payload in events if name == "log"]
+        self.assertTrue(any("повтор AGGREGATE" in item for item in logs))
+
+    def test_global_aggregate_preserves_large_decimal_precision(self) -> None:
+        connection = FakeConnection(
+            source=[
+                (1, Decimal("999999999999999999999999999999.99")),
+                (2, Decimal("0.01")),
+            ],
+            mode="aggregate_global",
+        )
+        events, files = self.run_query(connection)
+        self.assertIn("done", [name for name, _payload in events], events)
+        lines = files[0].read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "total\tmean")
+        total, mean = lines[1].split("\t")
+        self.assertNotIn("E", total.upper())
+        self.assertEqual(
+            Decimal(total), Decimal("1000000000000000000000000000000.00")
+        )
+        self.assertEqual(
+            Decimal(mean), Decimal("500000000000000000000000000000.00")
+        )
+
+    @staticmethod
+    def distinct_aggregate_source() -> list[tuple]:
+        return [
+            (1, "A", 10),
+            (2, "A", 10),
+            (3, "A", 20),
+            (4, "A", None),
+            (5, "B", 10),
+        ]
+
+    def assert_distinct_aggregate(self, query_mode: str, expected: list[str]) -> None:
+        connection = FakeConnection(
+            source=self.distinct_aggregate_source(),
+            mode="aggregate_distinct",
+            query_mode=query_mode,
+        )
+        events, files = self.run_query(connection)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(files[0].read_text(encoding="utf-8").splitlines(), expected)
+
+    def test_count_distinct_deduplicates_values_across_blocks(self) -> None:
+        self.assert_distinct_aggregate(
+            "count_distinct", ["day\tresult", "A\t2", "B\t1"]
+        )
+
+    def test_sum_distinct_sums_only_unique_values(self) -> None:
+        self.assert_distinct_aggregate(
+            "sum_distinct", ["day\tresult", "A\t30", "B\t10"]
+        )
+
+    def test_avg_distinct_uses_unique_sum_and_count(self) -> None:
+        self.assert_distinct_aggregate(
+            "avg_distinct", ["day\tresult", "A\t15", "B\t10"]
+        )
+
+    def test_select_distinct_deduplicates_rows_across_blocks(self) -> None:
+        connection = FakeConnection(
+            source=[
+                (1, "A", "x"),
+                (2, "A", "x"),
+                (3, "A", "y"),
+                (4, "B", "x"),
+                (5, "A", "x"),
+            ],
+            mode="distinct_rows",
+        )
+        events, files = self.run_query(connection)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tvalue", "A\tx", "A\ty", "B\tx"],
+        )
+
+    def test_select_distinct_checkpoint_resume_does_not_repeat_rows(self) -> None:
+        source = [
+            (1, "A", "x"),
+            (2, "A", "x"),
+            (3, "A", "y"),
+            (4, "B", "x"),
+            (5, "A", "x"),
+        ]
+        initial = FakeConnection(
+            failure=(2, "42703"),
+            source=source,
+            mode="distinct_rows",
+        )
+        events, files = self.run_query(initial)
+        self.assertIn("error", [name for name, _payload in events], events)
+        self.assertTrue(self.progress.exists())
+        self.assertTrue(self.grouped_state.exists())
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tvalue", "A\tx"],
+        )
+        state = json.loads(self.progress.read_text(encoding="utf-8"))
+
+        resumed = FakeConnection(source=source, mode="distinct_rows")
+        events, files = self.run_query(resumed, state, resume=True)
+        self.assertIn("done", [name for name, _payload in events], events)
+        self.assertEqual(
+            files[0].read_text(encoding="utf-8").splitlines(),
+            ["day\tvalue", "A\tx", "A\ty", "B\tx"],
+        )
+        self.assertFalse(self.progress.exists())
+        self.assertFalse(self.grouped_state.exists())
 
     def test_snapshot_executes_arbitrary_query_once(self) -> None:
         connection = FakeConnection(source=[1, 2, 3], mode="snapshot")

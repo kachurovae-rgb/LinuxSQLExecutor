@@ -16,12 +16,17 @@ import threading
 import tkinter as tk
 import traceback
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from uuid import UUID
 from tkinter import messagebox, scrolledtext, ttk
 from typing import Any
 
+from aggregate_query import (
+    AggregateChunkQuery,
+    build_aggregate_chunk_query,
+    build_distinct_chunk_query,
+)
 from query_engine import (
     QueryBuildError,
     RangeSpec,
@@ -52,25 +57,56 @@ GROUPED_STATE_PATH = APP_DIR / "query_grouped_progress.sqlite3"
 STATE_VERSION = 4
 
 STRATEGY_HELP = """АВТО
-Утилита анализирует SQL и выбирает стратегию. Простая выборка с указанным SQL-курсором переводится в KEYSET. Одиночный COUNT(*) обрабатывается через BASE_KEY. GROUP BY с одним COUNT(*), одним курсором и явно сопоставимыми групповыми полями автоматически разбивается через GROUPED с локальным суммированием частичных итогов. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение.
+Утилита анализирует SQL и выбирает стратегию. Простая выборка с указанным SQL-курсором переводится в KEYSET. Одиночный COUNT(*) и поддерживаемый COUNT(выражение) обрабатываются через BASE_KEY при наличии SQL-курсора, в том числе составного; выражение не обязано совпадать с курсором. GROUP BY с одним COUNT(*), одним курсором и явно сопоставимыми групповыми полями автоматически разбивается через GROUPED. При одиночном курсоре также автоматически разбиваются SUM, AVG, MIN и MAX (в том числе несколько агрегатов одновременно), COUNT/SUM/AVG(DISTINCT ...) и SELECT DISTINCT: частичные результаты объединяются в локальной SQLite-базе. SQL с параметрами :last_key и :chunk_size считается CUSTOM_CHUNK. Если безопасно разбить запрос нельзя, выбирается SNAPSHOT и до запуска показывается предупреждение с фактической причиной.
 
 KEYSET — построчная выборка по уникальному курсору
 В исходный запрос добавляется продолжение после последнего сохранённого значения или комбинации значений, сортировка по всем колонкам курсора и ограничение блока. Флажок «Составной SQL-курсор» открывает вторую колонку и кнопку «+» для добавления любого числа дополнительных колонок. Все поля изначально пустые, типы значений определяются автоматически из результата PostgreSQL. Колонки должны быть NOT NULL и сортируемыми, а их комбинация — уникальной на границе блока. Дополнительная строка проверяет границу: при неуникальности прогресс не меняется.
 
 BASE_KEY — уникальные базовые ключи
-Все колонки курсора группируются и сортируются в указанном порядке. Для исходного COUNT(*) результатом является количество уникальных значений или комбинаций. Для исходной выборки сохраняется одна строка на комбинацию; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
+Все колонки курсора группируются и сортируются в указанном порядке. Для исходного COUNT(*) результатом является количество уникальных значений или комбинаций. COUNT(выражение) поддерживается с одиночным и составным курсором, выражение может не совпадать с курсором: на каждый ключ добавляется 1 при не NULL значении и 0 при NULL. Дубли JOIN не увеличивают результат. COUNT/SUM/AVG(DISTINCT ...) в AUTO обрабатываются через AGGREGATE с одиночным курсором. Для исходной выборки сохраняется одна строка на комбинацию; остальные столбцы не выгружаются. Для всех строк и столбцов соединения используйте KEYSET с уникальным курсором результата или CUSTOM_CHUNK.
 
-GROUPED — автоматическое блочное агрегирование
-Применяется только в AUTO для GROUP BY с одним COUNT(*), одним SQL-курсором и групповыми полями, которые однозначно соответствуют GROUP BY. Сначала выбирается блок уникальных значений курсора, затем в каждой группе рассчитывается COUNT(DISTINCT <курсор>) только для них. Утилита сама суммирует одинаковые группы в локальной SQLite-базе и выдаёт обычный TSV. Как и в BASE_KEY, учитываются уникальные ключи базовой таблицы FROM: дубли JOIN не увеличивают результат. HAVING, ORDER BY, другие агрегаты, скрытые группировки и составной курсор остаются в SNAPSHOT.
+GROUPED — автоматическое блочное агрегирование COUNT(*)
+Применяется только в AUTO для GROUP BY с одним COUNT(*), одним SQL-курсором и групповыми полями, которые однозначно соответствуют GROUP BY. Сначала выбирается блок уникальных значений курсора, затем в каждой группе рассчитывается COUNT(DISTINCT <курсор>) только для них. Утилита сама суммирует одинаковые группы в локальной SQLite-базе и выдаёт обычный TSV. Как и в BASE_KEY, учитываются уникальные ключи базовой таблицы FROM: дубли JOIN не увеличивают результат. HAVING, ORDER BY, другие агрегаты, скрытые группировки и составной курсор остаются в SNAPSHOT либо переходят в AGGREGATE, если соответствуют его правилам.
+
+AGGREGATE и DISTINCT — автоматическое объединение частичных результатов
+В AUTO с одиночным SQL-курсором поддерживаются COUNT, SUM, AVG, MIN и MAX с GROUP BY и без него. В одном SELECT может быть несколько обычных агрегатов. Для AVG сохраняются частичные сумма и количество, поэтому итог не является средним от средних. SUM и COUNT складываются, MIN/MAX сравниваются между блоками. NULL обрабатывается по правилам SQL; пустой глобальный запрос возвращает COUNT=0 и NULL для SUM/AVG/MIN/MAX.
+COUNT/SUM/AVG(DISTINCT выражение) поддерживаются как единственный агрегат в SELECT: одинаковые не NULL значения из разных блоков учитываются один раз. SELECT DISTINCT собирает полные строки и удаляет повторы между блоками. Промежуточные значения и курсор сохраняются в SQLite одной транзакцией, поэтому повтор или продолжение после сбоя не дублирует результат. После успеха служебная база удаляется, а пользователь получает обычный TSV без ручной постобработки.
+Для этих стратегий нужен одиночный сортируемый NOT NULL курсор. ORDER BY, HAVING, FILTER, OVER, UNION, LIMIT/OFFSET и неподдерживаемые агрегаты остаются в SNAPSHOT. Размер блока ограничивает число уникальных значений курсора, но не число строк JOIN на одно значение.
 
 CUSTOM_CHUNK — пользовательский шаблон блока
 Позволяет использовать WITH, GROUP BY, оконные функции и другой сложный SQL. Запрос обязан содержать :last_key и :chunk_size. Необязательный параметр: :chunk_offset. Каждый непустой результат обязан содержать не NULL поле __chunk_key; следующий вызов получит его как :last_key. Пустой результат завершает выполнение. Необязательное логическое поле __chunk_finished завершает выполнение после текущего блока. Если присутствует __chunk_count, значения суммируются и сохраняется только итог; иначе строки записываются в файл. Динамический составной курсор в этой стратегии не применяется: логику курсора задаёт автор шаблона.
 
 SNAPSHOT — произвольный SQL одним проходом
-Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для глобальных агрегатов, оконных функций, DISTINCT и UNION. Если включён диапазон значений, его условие добавляется к указанной колонке в основном SELECT; для UNION/INTERSECT/EXCEPT границы нужно внести вручную. Разбиения на блоки нет. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение.
+Запрос выполняется одним SQL-оператором с одним снапшотом данных. Подходит для неподдерживаемых агрегатов, оконных функций, UNION и других конструкций, которые нельзя безопасно переписать автоматически. Если включён диапазон значений, его условие добавляется к указанной колонке в основном SELECT; для UNION/INTERSECT/EXCEPT границы нужно внести вручную. Разбиения на блоки нет. При SQLSTATE 40001 весь запрос начинается заново. Перед запуском всегда показывается предупреждение с причиной выбора этой стратегии.
 
 ДИАПАЗОН ЗНАЧЕНИЙ
 Диапазон не зависит от колонок курсора. Пользователь указывает произвольную колонку, её тип и включённые начальную и/или конечную границы. При существующем WHERE добавляется AND, иначе — WHERE. В CUSTOM_CHUNK условие пишет автор шаблона, а :start_key и :end_key получают значения границ с выбранным типом."""
+
+
+SQL_SPLITTING_HELP = """В режиме «Авто» утилита сама определяет, можно ли безопасно разбить запрос. Для большинства вариантов нужен SQL-курсор — сортируемая NOT NULL колонка или комбинация колонок, однозначно определяющая порядок записей.
+
+ОБЫЧНАЯ ВЫБОРКА
+Запросы вида SELECT … FROM … WHERE … разбиваются на части по одиночному или составному курсору. Каждая следующая часть продолжается после последней сохранённой записи, поэтому после ошибки повторяется только незавершённый блок.
+
+COUNT(*) И COUNT(выражение)
+Одиночный COUNT разбивается по одиночному или составному курсору. Результат — число уникальных значений курсора базовой таблицы FROM: повторы, возникшие из-за JOIN, не увеличивают счётчик. Для COUNT(выражение) учитываются только не NULL значения; выражение может не совпадать с курсором.
+
+GROUP BY С COUNT(*)
+Запрос с одним COUNT(*) разбивается при одиночном курсоре, если все поля GROUP BY явно перечислены в SELECT. Частичные результаты одинаковых групп автоматически складываются.
+
+SUM, AVG, MIN И MAX
+Поддерживаются запросы с GROUP BY и без него, в том числе несколько обычных агрегатов одновременно. Нужен одиночный курсор. Частичные суммы, количества, минимумы и максимумы объединяются автоматически; AVG вычисляется по общей сумме и общему количеству значений.
+
+DISTINCT
+SELECT DISTINCT разбивается по одиночному курсору, а повторяющиеся строки удаляются из итогового результата. Также поддерживается один COUNT, SUM или AVG с DISTINCT в SELECT: значение, встретившееся в разных блоках, учитывается один раз. Такой DISTINCT-агрегат должен быть единственным агрегатом запроса.
+
+ПОЛЬЗОВАТЕЛЬСКИЙ ШАБЛОН
+В режиме CUSTOM_CHUNK опытный пользователь может описать собственное разбиение сложного SQL с параметрами :last_key и :chunk_size. Подробный шаблон доступен через кнопку «?» возле выбора режима.
+
+ЕСЛИ АВТОМАТИЧЕСКАЯ РАЗБИВКА НЕ ПОДДЕРЖИВАЕТСЯ
+Запрос выполняется одним проходом после предупреждения. Это относится, например, к WITH, оконным функциям, UNION и неподдерживаемым агрегатам. Для автоматических агрегатов и DISTINCT также не поддерживаются ORDER BY, HAVING, FILTER, OVER и LIMIT/OFFSET. В однопроходном режиме после ошибки запрос начинается заново.
+
+Для автоматически разбиваемых запросов можно дополнительно задать диапазон значений: его условие будет добавлено в каждый блок. Пользователь всегда получает обычный итоговый файл; ручная обработка промежуточных данных не требуется."""
 
 
 STRATEGY_SHORT = {
@@ -118,7 +154,7 @@ GROUP BY t.id
 ORDER BY t.id
 LIMIT 1000;
 
-Для исходного COUNT(*) сохраняется количество уникальных ключей. Для исходной выборки сохраняется одна строка на ключ.""",
+Для исходного COUNT(*) сохраняется количество уникальных ключей. Для COUNT(выражение) суммируются только ключи с не NULL значением; выражение может не совпадать с одиночным или составным курсором. Для исходной выборки сохраняется одна строка на ключ.""",
     "CUSTOM_CHUNK": """Как работает стратегия
 Пользователь сам описывает SQL одной части. Утилита подставляет параметры, выполняет шаблон, запоминает последний __chunk_key и передаёт его следующему вызову как :last_key.
 
@@ -403,6 +439,272 @@ def write_grouped_result(database: sqlite3.Connection, path: Path) -> int:
         os.fsync(stream.fileno())
     os.replace(temporary, path)
     return len(rows)
+
+
+def add_aggregate_numbers(left: Any, right: Any) -> Any:
+    """Add numeric partials without routing exact values through SQLite REAL."""
+    if isinstance(left, float) or isinstance(right, float):
+        return float(left) + float(right)
+    if isinstance(left, int) and isinstance(right, int):
+        return left + right
+    first = left if isinstance(left, Decimal) else Decimal(left)
+    second = right if isinstance(right, Decimal) else Decimal(right)
+    if not first.is_finite() or not second.is_finite():
+        raise QueryBuildError("Не поддерживаются бесконечные или NaN значения агрегата.")
+    integer_digits = max(first.adjusted(), second.adjusted(), 0) + 3
+    fractional_digits = max(
+        0,
+        -min(first.as_tuple().exponent, second.as_tuple().exponent),
+    )
+    with localcontext() as context:
+        context.prec = max(38, integer_digits + fractional_digits + 2)
+        return first + second
+
+
+def divide_aggregate_number(total: Any, count: int) -> Any:
+    if isinstance(total, float):
+        return total / count
+    decimal_total = total if isinstance(total, Decimal) else Decimal(total)
+    with localcontext() as context:
+        context.prec = max(38, len(decimal_total.as_tuple().digits) + 18)
+        return decimal_total / Decimal(count)
+
+
+def initial_aggregate_state(spec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "function": spec["function"],
+        "distinct": bool(spec["distinct"]),
+        "count": "0",
+        "sum": None,
+        "value": None,
+    }
+
+
+def merge_stored_sum(state: dict[str, Any], value: Any) -> None:
+    if value is None:
+        return
+    if state["sum"] is None:
+        state["sum"] = encode_group_value(value)
+        return
+    current = decode_group_value(state["sum"])
+    state["sum"] = encode_group_value(add_aggregate_numbers(current, value))
+
+
+def merge_stored_extreme(state: dict[str, Any], value: Any) -> None:
+    if value is None:
+        return
+    if state["value"] is None:
+        state["value"] = encode_group_value(value)
+        return
+    current = decode_group_value(state["value"])
+    try:
+        replace = value < current if state["function"] == "min" else value > current
+    except TypeError as error:
+        raise QueryBuildError(
+            f"Тип значения {type(value).__name__} не поддерживает объединение "
+            f"{state['function'].upper()} между блоками."
+        ) from error
+    if replace:
+        state["value"] = encode_group_value(value)
+
+
+def apply_distinct_value(state: dict[str, Any], value: Any) -> None:
+    function = state["function"]
+    if function in ("count", "avg"):
+        state["count"] = str(int(state["count"]) + 1)
+    if function in ("sum", "avg"):
+        merge_stored_sum(state, value)
+    if function in ("min", "max"):
+        merge_stored_extreme(state, value)
+
+
+def merge_aggregate_row(
+    state: dict[str, Any],
+    spec: dict[str, Any],
+    row: tuple[Any, ...],
+) -> None:
+    function = spec["function"]
+    indexes = spec["partial_indexes"]
+    if function == "count":
+        state["count"] = str(int(state["count"]) + int(row[indexes[0]] or 0))
+    elif function == "sum":
+        merge_stored_sum(state, row[indexes[0]])
+    elif function == "avg":
+        merge_stored_sum(state, row[indexes[0]])
+        state["count"] = str(int(state["count"]) + int(row[indexes[1]] or 0))
+    elif function in ("min", "max"):
+        merge_stored_extreme(state, row[indexes[0]])
+    else:
+        raise QueryBuildError(f"Неизвестный агрегат {function!r}.")
+
+
+def merge_storage_rows(
+    database: sqlite3.Connection,
+    layout: dict[str, Any],
+    rows: list[tuple[Any, ...]],
+    next_position: int,
+) -> int:
+    """Merge one committed block and return the next display position."""
+    if layout["operation"] == "distinct_rows":
+        for row in rows:
+            values = [row[index] for index in layout["group_value_indexes"]]
+            values_payload = json.dumps(
+                [encode_group_value(value) for value in values],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            key_payload = json.dumps(
+                [encode_group_key_value(value) for value in values],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            inserted = database.execute(
+                "INSERT OR IGNORE INTO storage_rows"
+                "(row_key, row_values, first_seen) VALUES (?, ?, ?)",
+                (key_payload, values_payload, next_position + 1),
+            )
+            if inserted.rowcount:
+                next_position += 1
+        return next_position
+
+    group_value_indexes = layout["group_value_indexes"]
+    specs = layout["aggregates"]
+    for row in rows:
+        group_values = [row[index] for index in group_value_indexes]
+        values_payload = json.dumps(
+            [encode_group_value(value) for value in group_values],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        key_payload = json.dumps(
+            [encode_group_key_value(value) for value in group_values],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        existing = database.execute(
+            "SELECT aggregate_state FROM storage_groups WHERE group_key = ?",
+            (key_payload,),
+        ).fetchone()
+        states = (
+            [initial_aggregate_state(spec) for spec in specs]
+            if existing is None
+            else json.loads(existing[0])
+        )
+        for spec, state in zip(specs, states):
+            value_index = spec["partial_indexes"][0]
+            if spec["distinct"]:
+                value = row[value_index]
+                if value is None:
+                    continue
+                value_payload = json.dumps(
+                    encode_group_value(value), ensure_ascii=False, separators=(",", ":")
+                )
+                value_key = json.dumps(
+                    encode_group_key_value(value),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                inserted = database.execute(
+                    "INSERT OR IGNORE INTO storage_values"
+                    "(group_key, select_index, value_key, value_payload) "
+                    "VALUES (?, ?, ?, ?)",
+                    (key_payload, spec["select_index"], value_key, value_payload),
+                )
+                if inserted.rowcount:
+                    apply_distinct_value(state, value)
+            else:
+                merge_aggregate_row(state, spec, row)
+        state_payload = json.dumps(states, ensure_ascii=False, separators=(",", ":"))
+        if existing is None:
+            next_position += 1
+            database.execute(
+                "INSERT INTO storage_groups"
+                "(group_key, group_values, aggregate_state, first_seen) "
+                "VALUES (?, ?, ?, ?)",
+                (key_payload, values_payload, state_payload, next_position),
+            )
+        else:
+            database.execute(
+                "UPDATE storage_groups SET aggregate_state = ? WHERE group_key = ?",
+                (state_payload, key_payload),
+            )
+    return next_position
+
+
+def aggregate_output_value(spec: dict[str, Any], state: dict[str, Any]) -> Any:
+    function = spec["function"]
+    if function == "count":
+        return int(state["count"])
+    if function == "sum":
+        return None if state["sum"] is None else decode_group_value(state["sum"])
+    if function == "avg":
+        count = int(state["count"])
+        if not count or state["sum"] is None:
+            return None
+        return divide_aggregate_number(decode_group_value(state["sum"]), count)
+    if function in ("min", "max"):
+        return None if state["value"] is None else decode_group_value(state["value"])
+    raise QueryBuildError(f"Неизвестный агрегат {function!r}.")
+
+
+def storage_output_count(database: sqlite3.Connection, operation: str) -> int:
+    table = "storage_rows" if operation == "distinct_rows" else "storage_groups"
+    return int(database.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+
+def write_storage_result(database: sqlite3.Connection, path: Path) -> int:
+    """Atomically export generic aggregate or DISTINCT state as TSV."""
+    layout = json.loads(grouped_metadata(database, "layout") or "null")
+    if not layout:
+        path.touch(exist_ok=True)
+        return 0
+    operation = layout["operation"]
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with temporary.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        writer.writerow(layout["column_names"])
+        if operation == "distinct_rows":
+            rows = database.execute(
+                "SELECT row_values FROM storage_rows ORDER BY first_seen"
+            ).fetchall()
+            for (values_payload,) in rows:
+                values = [decode_group_value(item) for item in json.loads(values_payload)]
+                writer.writerow([format_cell(value) for value in values])
+        else:
+            rows = database.execute(
+                "SELECT group_values, aggregate_state FROM storage_groups ORDER BY first_seen"
+            ).fetchall()
+            for group_values_payload, states_payload in rows:
+                group_values = [
+                    decode_group_value(item) for item in json.loads(group_values_payload)
+                ]
+                states = json.loads(states_payload)
+                output_row: list[Any] = [None] * layout["result_column_count"]
+                for index, value in zip(layout["group_indexes"], group_values):
+                    output_row[index] = value
+                for spec, state in zip(layout["aggregates"], states):
+                    output_row[spec["select_index"]] = aggregate_output_value(spec, state)
+                writer.writerow(
+                    [
+                        format(value, "f") if isinstance(value, Decimal) else format_cell(value)
+                        for value in output_row
+                    ]
+                )
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    return len(rows)
+
+
+def ensure_global_storage_group(database: sqlite3.Connection, layout: dict[str, Any]) -> None:
+    if layout["operation"] != "aggregate" or layout["group_indexes"]:
+        return
+    states = [initial_aggregate_state(spec) for spec in layout["aggregates"]]
+    database.execute(
+        "INSERT OR IGNORE INTO storage_groups"
+        "(group_key, group_values, aggregate_state, first_seen) VALUES ('[]', '[]', ?, 0)",
+        (json.dumps(states, ensure_ascii=False, separators=(",", ":")),),
+    )
 
 
 def completion_report(blocks_completed: int, selected_records: int) -> str:
@@ -935,6 +1237,12 @@ class Application:
             ),
             foreground="#444444",
         ).pack(anchor="w", pady=(0, 5))
+        self.sql_help_button = ttk.Button(
+            sql_frame,
+            text="Справка по разбивке SQL",
+            command=self.show_sql_splitting_help,
+        )
+        self.sql_help_button.pack(anchor="w", pady=(0, 7))
         self.sql_text = PostgreSqlEditor(
             sql_frame, height=14, wrap="none", undo=True, font=("TkFixedFont", 10)
         )
@@ -1283,11 +1591,29 @@ class Application:
         descriptions = {
             "Авто": "Автоматический анализ SQL и выбор безопасной стратегии.",
             "KEYSET": "Построчная выгрузка по одной или нескольким сортируемым колонкам без OFFSET.",
-            "BASE_KEY": "Одна запись на уникальную комбинацию колонок; COUNT(*) не завышается дублями JOIN.",
+            "BASE_KEY": "Одна запись на уникальную комбинацию колонок; COUNT(*) и COUNT(выражение) не завышаются дублями JOIN.",
             "CUSTOM_CHUNK": "Пользовательский SQL-шаблон с параметрами блока и служебным курсором.",
             "SNAPSHOT": "Любой SQL одним проходом; перед запуском выводится предупреждение.",
         }
         self.strategy_description_var.set(descriptions[self.mode_var.get()])
+
+    def show_sql_splitting_help(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Какие запросы разбиваются на блоки")
+        dialog.geometry("780x570")
+        dialog.minsize(560, 400)
+        dialog.transient(self.root)
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
+        text = scrolledtext.ScrolledText(
+            dialog, wrap="word", font=("TkDefaultFont", 11), padx=16, pady=14
+        )
+        text.grid(row=0, column=0, sticky="nsew")
+        text.insert("1.0", SQL_SPLITTING_HELP)
+        text.configure(state="disabled")
+        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).grid(
+            row=1, column=0, pady=10
+        )
 
     def show_strategy_help(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -1718,6 +2044,23 @@ class Application:
             except QueryBuildError as error:
                 messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
                 return
+        elif strategy in ("aggregate", "distinct"):
+            try:
+                builder = (
+                    build_distinct_chunk_query
+                    if strategy == "distinct"
+                    else build_aggregate_chunk_query
+                )
+                builder(
+                    query,
+                    cursor_expressions,
+                    None,
+                    chunk_size,
+                    range_spec,
+                )
+            except QueryBuildError as error:
+                messagebox.showwarning("Настройка итераций", str(error), parent=self.root)
+                return
         elif strategy != "snapshot":
             try:
                 build_keyset_query(
@@ -1986,6 +2329,9 @@ class Application:
         if strategy == "grouped":
             self.execute_grouped(config, saved_state, resume)
             return
+        if strategy in ("aggregate", "distinct"):
+            self.execute_storage_aggregate(config, saved_state, resume)
+            return
         if strategy == "snapshot":
             self.execute_snapshot(config)
             return
@@ -2125,7 +2471,11 @@ class Application:
                     finished = received_keys < chunk_size
 
                     if source_is_count:
-                        total_count += received_keys
+                        if rows and len(rows[0]) > cursor_count:
+                            block_count = sum(int(row[cursor_count]) for row in rows)
+                        else:
+                            block_count = received_keys
+                        total_count += block_count
                         write_count_result(output_file, total_count)
                     else:
                         if not header_written:
@@ -2590,6 +2940,335 @@ class Application:
 
             if stopped or self.stop_event.is_set():
                 self.emit("log", "Выполнение GROUPED остановлено; прогресс сохранён.")
+                self.emit("stopped", str(output_file))
+                return
+
+            PROGRESS_PATH.unlink(missing_ok=True)
+            database.close()
+            database = None
+            GROUPED_STATE_PATH.unlink(missing_ok=True)
+            self.emit("log", completion_report(blocks_completed, total_count))
+            self.emit("done", str(output_file))
+        except Exception as error:
+            details = exception_details(error)
+            if not isinstance(error, (KeyboardInterrupt, SystemExit)):
+                details += "\n\nТехническая информация:\n" + "".join(
+                    traceback.format_exception_only(type(error), error)
+                ).strip()
+            self.emit(
+                "error",
+                (details, str(output_file) if output_file else ""),
+            )
+        finally:
+            if database is not None:
+                database.close()
+            self.retain_connection(connection)
+
+    def execute_storage_aggregate(
+        self,
+        config: dict[str, Any],
+        saved_state: dict[str, Any] | None,
+        resume: bool,
+    ) -> None:
+        strategy = config["strategy"]
+        builder = (
+            build_distinct_chunk_query
+            if strategy == "distinct"
+            else build_aggregate_chunk_query
+        )
+        connection = self.get_connection()
+        if not self.connection_is_usable(connection):
+            connection = None
+        database: sqlite3.Connection | None = None
+        output_file: Path | None = None
+        stopped = False
+        try:
+            identity = config["identity"]
+            query = identity["sql"]
+            chunk_size = config["chunk_size"]
+            delay = config["delay"]
+            max_retries = config["max_retries"]
+            expressions = config_cursor_expressions(config)
+            range_spec = config_range_spec(config)
+            initial_chunk = builder(query, expressions, None, chunk_size, range_spec)
+            layout = initial_chunk.layout()
+            operation = layout["operation"]
+
+            if resume and saved_state is not None:
+                if saved_state.get("mode") != strategy:
+                    raise QueryBuildError(
+                        f"Сохранённый прогресс не относится к {strategy.upper()}."
+                    )
+                output_file = Path(saved_state["output_file"])
+                if not GROUPED_STATE_PATH.is_file():
+                    raise QueryBuildError(
+                        "Не найдена локальная база промежуточных результатов. "
+                        "Начните запрос заново."
+                    )
+                database = sqlite3.connect(GROUPED_STATE_PATH)
+                database.execute("PRAGMA busy_timeout = 5000")
+                database.execute("PRAGMA synchronous = FULL")
+                stored_identity = json.loads(grouped_metadata(database, "identity") or "null")
+                stored_layout = json.loads(grouped_metadata(database, "layout") or "null")
+                if stored_identity != identity or stored_layout != layout:
+                    raise QueryBuildError(
+                        "Локальная база результатов не соответствует текущему запросу."
+                    )
+                last_cursor = decode_cursor_values(
+                    json.loads(grouped_metadata(database, "last_cursor") or "null")
+                )
+                total_count = int(grouped_metadata(database, "total_count") or 0)
+                keys_processed = int(grouped_metadata(database, "keys_processed") or 0)
+                blocks_completed = int(grouped_metadata(database, "blocks_completed") or 0)
+                next_position = int(grouped_metadata(database, "next_position") or 0)
+                self.emit(
+                    "log",
+                    f"Продолжение {strategy.upper()} после курсора "
+                    f"{last_cursor or 'начало'}; записей в результате={total_count}.",
+                )
+            else:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                output_file = APP_DIR / f"query_result_{stamp}.txt"
+                output_file.touch()
+                GROUPED_STATE_PATH.unlink(missing_ok=True)
+                database = sqlite3.connect(GROUPED_STATE_PATH)
+                os.chmod(GROUPED_STATE_PATH, 0o600)
+                database.execute("PRAGMA busy_timeout = 5000")
+                database.execute("PRAGMA synchronous = FULL")
+                database.execute("PRAGMA journal_mode = DELETE")
+                database.executescript(
+                    """
+                    CREATE TABLE grouped_metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    CREATE TABLE storage_groups (
+                        group_key TEXT PRIMARY KEY,
+                        group_values TEXT NOT NULL,
+                        aggregate_state TEXT NOT NULL,
+                        first_seen INTEGER NOT NULL UNIQUE
+                    );
+                    CREATE TABLE storage_values (
+                        group_key TEXT NOT NULL,
+                        select_index INTEGER NOT NULL,
+                        value_key TEXT NOT NULL,
+                        value_payload TEXT NOT NULL,
+                        PRIMARY KEY (group_key, select_index, value_key)
+                    );
+                    CREATE TABLE storage_rows (
+                        row_key TEXT PRIMARY KEY,
+                        row_values TEXT NOT NULL,
+                        first_seen INTEGER NOT NULL UNIQUE
+                    );
+                    """
+                )
+                last_cursor = None
+                total_count = 0
+                keys_processed = 0
+                blocks_completed = 0
+                next_position = 0
+                with database:
+                    metadata = {
+                        "schema_version": "storage1",
+                        "identity": json.dumps(identity, ensure_ascii=False),
+                        "layout": json.dumps(layout, ensure_ascii=False),
+                        "last_cursor": "null",
+                        "total_count": "0",
+                        "keys_processed": "0",
+                        "blocks_completed": "0",
+                        "next_position": "0",
+                    }
+                    database.executemany(
+                        "INSERT INTO grouped_metadata(key, value) VALUES (?, ?)",
+                        metadata.items(),
+                    )
+                    ensure_global_storage_group(database, layout)
+
+            assert output_file is not None
+            assert database is not None
+
+            def save_progress() -> None:
+                atomic_write_json(
+                    PROGRESS_PATH,
+                    {
+                        "version": STATE_VERSION,
+                        "identity": identity,
+                        "mode": strategy,
+                        "source_is_count": False,
+                        "output_file": str(output_file),
+                        "last_cursor": encode_cursor_values(last_cursor),
+                        "rows_written": total_count,
+                        "total_count": total_count,
+                        "keys_processed": keys_processed,
+                        "header_written": True,
+                        "blocks_completed": blocks_completed,
+                    },
+                )
+
+            if not resume:
+                save_progress()
+
+            retries = 0
+            while not self.stop_event.is_set():
+                chunk: AggregateChunkQuery = builder(
+                    query,
+                    expressions,
+                    last_cursor[0] if last_cursor is not None else None,
+                    chunk_size,
+                    range_spec,
+                )
+                cursor_label = (
+                    "начало"
+                    if last_cursor is None
+                    else format_cell(last_cursor[0])
+                )
+                self.emit(
+                    "status",
+                    f"{strategy.upper()}: блок после курсора {cursor_label}…",
+                )
+                try:
+                    if connection is None:
+                        self.emit("status", "Повторное подключение к PostgreSQL…")
+                        connection = self.connect(config)
+                        self.emit("log", "Подключение установлено.")
+                    with connection.cursor() as cursor:
+                        cursor.execute(chunk.sql, chunk.parameters)
+                        rows = cursor.fetchall()
+                        description = cursor.description
+                except Exception as error:
+                    if self.stop_event.is_set():
+                        stopped = True
+                        break
+                    if is_recovery_conflict(error) and retries < max_retries:
+                        retries += 1
+                        self.emit(
+                            "log",
+                            f"SQLSTATE 40001: повтор {strategy.upper()} с тем же курсором "
+                            f"{cursor_label}; попытка {retries}/{max_retries} "
+                            f"через {delay} сек.",
+                        )
+                        self.close_connection(connection)
+                        connection = None
+                        if self.stop_event.wait(delay):
+                            stopped = True
+                            break
+                        continue
+                    raise
+
+                retries = 0
+                expected_columns = chunk.partial_column_count + 4
+                if description is None or len(description) != expected_columns:
+                    raise QueryBuildError(
+                        f"{strategy.upper()}: PostgreSQL вернул неожиданную структуру результата."
+                    )
+                present_index = chunk.partial_column_count
+                key_index = present_index + 1
+                key_count_index = present_index + 2
+                null_count_index = present_index + 3
+                if not rows:
+                    raise QueryBuildError(
+                        f"{strategy.upper()}: блок не вернул служебные метаданные."
+                    )
+                key_count = int(rows[0][key_count_index] or 0)
+                null_count = int(rows[0][null_count_index] or 0)
+                if any(
+                    int(row[key_count_index] or 0) != key_count
+                    or int(row[null_count_index] or 0) != null_count
+                    for row in rows
+                ):
+                    raise QueryBuildError(
+                        f"{strategy.upper()}: метаданные блока не совпадают между строками."
+                    )
+                if null_count:
+                    raise QueryBuildError(
+                        f"{strategy.upper()}: SQL-курсор вернул NULL. "
+                        "Выберите NOT NULL колонку; прогресс текущего блока не сохранён."
+                    )
+
+                finished = key_count == 0
+                if finished:
+                    if len(rows) != 1:
+                        raise QueryBuildError(
+                            f"{strategy.upper()}: некорректный признак пустого блока."
+                        )
+                    global_plain_aggregate = (
+                        strategy == "aggregate"
+                        and not chunk.group_indexes
+                        and not any(spec.distinct for spec in chunk.aggregates)
+                    )
+                    if rows[0][present_index] is not None and not global_plain_aggregate:
+                        raise QueryBuildError(
+                            f"{strategy.upper()}: некорректный признак пустого блока."
+                        )
+                    new_cursor = None
+                    block_rows: list[tuple[Any, ...]] = []
+                else:
+                    if any(row[present_index] is None for row in rows):
+                        raise QueryBuildError(
+                            f"{strategy.upper()}: выбранные ключи не вернули результат."
+                        )
+                    block_rows = rows
+                    new_cursor = rows[-1][key_index]
+                    if new_cursor is None:
+                        raise QueryBuildError(
+                            f"{strategy.upper()}: служебный курсор равен NULL."
+                        )
+                    if last_cursor is not None:
+                        try:
+                            cursor_not_advanced = new_cursor <= last_cursor[0]
+                        except TypeError as error:
+                            raise QueryBuildError(
+                                f"{strategy.upper()}: тип нового курсора не поддерживает сравнение."
+                            ) from error
+                        if cursor_not_advanced:
+                            raise QueryBuildError(
+                                f"{strategy.upper()}: новый курсор не продвигается вперёд."
+                            )
+                    if any(row[key_index] != new_cursor for row in rows):
+                        raise QueryBuildError(
+                            f"{strategy.upper()}: курсор различается внутри блока."
+                        )
+
+                with database:
+                    next_position = merge_storage_rows(
+                        database, layout, block_rows, next_position
+                    )
+                    if not finished:
+                        last_cursor = (new_cursor,)
+                    keys_processed += key_count
+                    blocks_completed += 1
+                    total_count = storage_output_count(database, operation)
+                    metadata = {
+                        "last_cursor": json.dumps(
+                            encode_cursor_values(last_cursor), ensure_ascii=False
+                        ),
+                        "total_count": str(total_count),
+                        "keys_processed": str(keys_processed),
+                        "blocks_completed": str(blocks_completed),
+                        "next_position": str(next_position),
+                    }
+                    database.executemany(
+                        "INSERT INTO grouped_metadata(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        metadata.items(),
+                    )
+
+                write_storage_result(database, output_file)
+                save_progress()
+                self.emit(
+                    "log",
+                    f"{strategy.upper()}: выбрано ключей={key_count}, "
+                    f"строк частичного результата={len(block_rows)}, "
+                    f"записей всего={total_count}, последний курсор={last_cursor}.",
+                )
+                if finished:
+                    break
+
+            if stopped or self.stop_event.is_set():
+                self.emit(
+                    "log",
+                    f"Выполнение {strategy.upper()} остановлено; прогресс сохранён.",
+                )
                 self.emit("stopped", str(output_file))
                 return
 

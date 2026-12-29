@@ -27,6 +27,13 @@ fi
 
 mkdir -p "$OUTPUT_DIR"
 
+"$VENV_DIR/bin/python" -m py_compile \
+    "$SCRIPT_DIR/pg_iterative_gui.py" \
+    "$SCRIPT_DIR/query_engine.py" \
+    "$SCRIPT_DIR/aggregate_query.py" \
+    "$SCRIPT_DIR/sql_editor.py" \
+    "$SCRIPT_DIR/test_execution.py"
+
 "$VENV_DIR/bin/python" -m PyInstaller \
     --noconfirm \
     --clean \

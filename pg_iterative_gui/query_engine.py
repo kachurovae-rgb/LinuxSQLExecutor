@@ -598,20 +598,46 @@ def build_keyset_query(
     core_end = order_position if order_position is not None else len(query)
     from_and_where = query[from_word.start : core_end].rstrip()
 
-    is_count = bool(
+    is_count_star = bool(
         re.fullmatch(
             r'(?is)\s*count\s*\(\s*\*\s*\)\s*'
             r'(?:as\s+)?(?:"[^"]+"|[a-z_][a-z_0-9$]*)?\s*',
             select_list,
         )
     )
+    count_column_match = re.fullmatch(
+        r'(?is)\s*count\s*\(\s*([^()]+?)\s*\)\s*'
+        r'(?:as\s+)?(?:"[^"]+"|[a-z_][a-z_0-9$]*)?\s*',
+        select_list,
+    )
+    count_expression = (
+        count_column_match.group(1).strip()
+        if count_column_match and count_column_match.group(1).strip() != "*"
+        else None
+    )
+    if count_expression and re.match(r"(?is)^DISTINCT\b", count_expression):
+        raise QueryBuildError(
+            "COUNT(DISTINCT ...) имеет другую семантику и не разбивается "
+            "автоматически. Используйте SNAPSHOT или CUSTOM_CHUNK."
+        )
+    is_cursor_count = bool(
+        count_expression
+        and any(
+            _canonical_expression(count_expression) == _canonical_expression(expression)
+            for expression in expressions
+        )
+    )
+    is_count = is_count_star or count_expression is not None
     if requested_mode == "count":
         if not is_count:
-            raise QueryBuildError("В режиме COUNT(*) запрос должен иметь вид SELECT count(*) FROM ...")
+            raise QueryBuildError(
+                "В режиме COUNT запрос должен содержать одиночный COUNT(*) "
+                "или COUNT(выражение)."
+            )
         mode = "count"
     elif requested_mode in ("select", "keyset"):
         if is_count:
-            raise QueryBuildError("Для COUNT(*) используйте BASE_KEY или автоматический режим.")
+            raise QueryBuildError("Для COUNT используйте BASE_KEY или автоматический режим.")
         mode = "select"
     elif requested_mode == "base_key":
         mode = "base_key"
@@ -624,8 +650,8 @@ def build_keyset_query(
     ):
         raise QueryBuildError(
             "В списке SELECT используется агрегатная функция. Автоматически "
-            "разбивается только одиночный COUNT(*); COUNT(column), SUM, AVG и "
-            "другие агрегаты требуют SNAPSHOT или CUSTOM_CHUNK."
+            "разбиваются одиночные COUNT(*) и COUNT(выражение) при указанном "
+            "SQL-курсоре. Другие агрегаты требуют SNAPSHOT или CUSTOM_CHUNK."
         )
 
     parameters: list[Any] = []
@@ -656,13 +682,20 @@ def build_keyset_query(
     aliases = _cursor_aliases(expressions)
 
     if mode == "base_key":
+        value_count = ""
+        if count_expression and not is_cursor_count:
+            value_count = (
+                f", CASE WHEN COUNT({count_expression}) > 0 "
+                "THEN 1 ELSE 0 END AS __pg_count"
+            )
         sql = (
-            f"{prefix} {aliases} {from_and_where} "
+            f"{prefix} {aliases}{value_count} {from_and_where} "
             f"GROUP BY {cursor_sql} ORDER BY {cursor_sql} LIMIT %s"
         )
     elif mode == "count":
+        partial_count = "count(*)" if is_count_star else f"count({count_expression})"
         sql = (
-            f"{prefix} {aliases}, count(*) AS __pg_count "
+            f"{prefix} {aliases}, {partial_count} AS __pg_count "
             f"{from_and_where} "
             f"GROUP BY {cursor_sql} ORDER BY {cursor_sql} LIMIT %s"
         )
@@ -834,21 +867,70 @@ def choose_strategy(
                 chunk_size,
             )
         except QueryBuildError as grouped_error:
-            has_group_by = False
+            from aggregate_query import (
+                build_aggregate_chunk_query,
+                build_distinct_chunk_query,
+            )
+
             try:
-                words = top_level_words(user_query)
-                has_group_by = any(
-                    word.value == "GROUP"
-                    and index + 1 < len(words)
-                    and words[index + 1].value == "BY"
-                    for index, word in enumerate(words)
+                build_aggregate_chunk_query(
+                    user_query,
+                    expressions,
+                    None,
+                    chunk_size,
                 )
-            except QueryBuildError:
-                pass
-            reason = grouped_error if has_group_by else keyset_error
+            except QueryBuildError as aggregate_error:
+                try:
+                    build_distinct_chunk_query(
+                        user_query,
+                        expressions,
+                        None,
+                        chunk_size,
+                    )
+                except QueryBuildError as distinct_error:
+                    has_group_by = False
+                    try:
+                        words = top_level_words(user_query)
+                        has_group_by = any(
+                            word.value == "GROUP"
+                            and index + 1 < len(words)
+                            and words[index + 1].value == "BY"
+                            for index, word in enumerate(words)
+                        )
+                    except QueryBuildError:
+                        pass
+                    is_distinct = bool(
+                        re.match(r"(?is)^\s*SELECT\s+DISTINCT\b", user_query)
+                    )
+                    has_aggregate = bool(
+                        re.search(
+                            r"(?is)\b(count|sum|avg|min|max|string_agg|array_agg|"
+                            r"json_agg|jsonb_agg|stddev|variance)\s*\(",
+                            user_query,
+                        )
+                    )
+                    if is_distinct:
+                        reason = distinct_error
+                    elif has_aggregate:
+                        reason = aggregate_error
+                    elif has_group_by:
+                        reason = grouped_error
+                    else:
+                        reason = keyset_error
+                    return StrategyChoice(
+                        "snapshot",
+                        "Автоматическое разбиение небезопасно или не поддерживается: "
+                        + str(reason),
+                    )
+                return StrategyChoice(
+                    "distinct",
+                    "SELECT DISTINCT разбивается по значениям курсора; одинаковые "
+                    "строки из разных блоков автоматически исключаются в SQLite.",
+                )
             return StrategyChoice(
-                "snapshot",
-                "Автоматическое разбиение небезопасно или не поддерживается: " + str(reason),
+                "aggregate",
+                "Агрегатный запрос разбивается по уникальным значениям курсора; "
+                "частичные результаты автоматически объединяются в SQLite.",
             )
         return StrategyChoice(
             "grouped",
@@ -860,7 +942,7 @@ def choose_strategy(
     if chunk.mode == "count":
         return StrategyChoice(
             "base_key",
-            "Для COUNT(*) выбран подсчёт уникальных значений базового курсора; "
+            "Для COUNT выбран подсчёт уникальных значений базового курсора; "
             "дубли JOIN не увеличивают результат.",
         )
     return StrategyChoice(
