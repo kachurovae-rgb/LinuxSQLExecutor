@@ -28,17 +28,3 @@ sha256sum -c PgIterativeGui.sha256
 1. Откройте **Actions → Build portable for Astra Linux 1.8 → Run workflow**.
 2. Workflow установит build-зависимости, соберёт onefile-исполняемый файл, запустит тесты и сформирует SHA-256.
 3. После после завершения скачайте артефакт.
-
-## 3. Запуск из исходников
-
-Требуются Linux, Python 3 с Tkinter и зависимость `psycopg[binary]`.
-
-```bash
-cd pg_iterative_gui
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-./run.sh
-```
-
-Если Tkinter отсутствует, в системе нужен пакет `python3-tk`. На машине без административных прав используйте portable-сборку.
