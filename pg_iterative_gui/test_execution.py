@@ -1089,6 +1089,14 @@ class EditorAndCursorTests(unittest.TestCase):
         payload = gui.encode_group_value(None)
         self.assertIsNone(gui.decode_group_value(payload))
 
+    def test_log_cursor_format_unwraps_only_single_value(self) -> None:
+        single = (261224275976450625,)
+        composite = (261224275976450625, datetime(2026, 12, 30, 8, 16, 33))
+        self.assertEqual(
+            gui.format_cursor_for_log(single), "261224275976450625"
+        )
+        self.assertEqual(gui.format_cursor_for_log(composite), str(composite))
+
     def test_native_cursor_values_survive_checkpoint_serialization(self) -> None:
         values = (
             True,
@@ -1381,6 +1389,20 @@ class GuiTests(unittest.TestCase):
         ):
             self.assertIn(expected, content)
         self.assertLess(len(content), 4000)
+        version_label = self.app.sql_help_version_label
+        self.assertEqual(str(version_label.cget("text")), "Версия: 1.0")
+        self.assertEqual(str(version_label.cget("anchor")), "e")
+        grid = version_label.grid_info()
+        self.assertEqual(int(grid["row"]), 2)
+        self.assertEqual(grid["sticky"], "e")
+        close_button = dialog.grid_slaves(row=1, column=0)[0]
+        self.assertGreater(int(grid["row"]), int(close_button.grid_info()["row"]))
+        grid_rows = [
+            int(widget.grid_info()["row"])
+            for widget in dialog.winfo_children()
+            if widget.winfo_manager() == "grid"
+        ]
+        self.assertEqual(int(grid["row"]), max(grid_rows))
         dialog.destroy()
 
     def test_clear_query_parameters_restores_defaults_and_clears_query_fields(self) -> None:
@@ -1492,19 +1514,10 @@ class GuiTests(unittest.TestCase):
         app.range_enabled_var.set(False)
         self.assertEqual(app.range_body.winfo_manager(), "")
 
-    def test_version_and_fixed_hidden_ssl_mode(self) -> None:
+    def test_version_is_not_in_connection_and_ssl_mode_is_fixed_hidden(self) -> None:
         app = self.app
-        self.assertEqual(gui.APP_VERSION, "v.1.0")
-        self.assertEqual(str(app.version_label.cget("text")), "v.1.0")
-        self.assertEqual(
-            str(app.version_label.master), str(app.connection_status_label.master)
-        )
-        packed_labels = app.version_label.master.pack_slaves()
-        self.assertLess(
-            packed_labels.index(app.version_label),
-            packed_labels.index(app.connection_status_label),
-        )
-        self.assertEqual(app.version_label.pack_info()["side"], "top")
+        self.assertEqual(gui.APP_VERSION, "1.0")
+        self.assertFalse(hasattr(app, "version_label"))
         self.assertEqual(app.connection_status_label.pack_info()["side"], "top")
 
         self.assertEqual(app.sslmode_label.winfo_manager(), "")

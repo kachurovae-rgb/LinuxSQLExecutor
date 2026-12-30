@@ -46,7 +46,7 @@ except ImportError:
 
 
 APP_NAME = "PostgreSQL — итерационные запросы"
-APP_VERSION = "v.1.0"
+APP_VERSION = "1.0"
 # In a PyInstaller onefile build __file__ points to a temporary extraction
 # directory. Keep profiles, progress and results beside the executable instead.
 if getattr(sys, "frozen", False):
@@ -711,6 +711,12 @@ def ensure_global_storage_group(database: sqlite3.Connection, layout: dict[str, 
     )
 
 
+def format_cursor_for_log(cursor: Any) -> str:
+    if isinstance(cursor, tuple) and len(cursor) == 1:
+        return str(cursor[0])
+    return str(cursor)
+
+
 def format_elapsed_time(elapsed_seconds: float) -> str:
     total_seconds = max(0, int(elapsed_seconds))
     hours, remainder = divmod(total_seconds, 3600)
@@ -1216,10 +1222,6 @@ class Application:
         self.connection_indicator.pack(side="right", padx=(6, 2))
         connection_state = ttk.Frame(connection_header)
         connection_state.pack(side="right")
-        self.version_label = ttk.Label(
-            connection_state, text=APP_VERSION, foreground="#555555"
-        )
-        self.version_label.pack(anchor="e")
         self.connection_status_label = ttk.Label(
             connection_state, textvariable=self.connection_status_var
         )
@@ -1757,8 +1759,16 @@ class Application:
         text.grid(row=0, column=0, sticky="nsew")
         text.insert("1.0", SQL_SPLITTING_HELP)
         text.configure(state="disabled")
-        ttk.Button(dialog, text="Закрыть", command=dialog.destroy).grid(
-            row=1, column=0, pady=10
+        close_button = ttk.Button(dialog, text="Закрыть", command=dialog.destroy)
+        close_button.grid(row=1, column=0, pady=10)
+        self.sql_help_version_label = ttk.Label(
+            dialog,
+            text=f"Версия: {APP_VERSION}",
+            foreground="#555555",
+            anchor="e",
+        )
+        self.sql_help_version_label.grid(
+            row=2, column=0, sticky="e", padx=16, pady=(0, 10)
         )
 
     def show_strategy_help(self) -> None:
@@ -2519,7 +2529,7 @@ class Application:
                 blocks_completed = int(saved_state.get("blocks_completed", 0))
                 self.emit(
                     "log",
-                    f"Продолжение после курсора {last_cursor}; "
+                    f"Продолжение после курсора {format_cursor_for_log(last_cursor)}; "
                     f"строк={rows_written}, count={total_count}.",
                 )
             else:
@@ -2650,7 +2660,7 @@ class Application:
                         "log",
                         f"BASE_KEY: уникальных ключей={received_keys}; "
                         f"всего={total_count if source_is_count else rows_written}; "
-                        f"последний курсор={last_cursor}.",
+                        f"последний курсор={format_cursor_for_log(last_cursor)}.",
                     )
                 elif actual_mode == "count":
                     received_keys = len(rows)
@@ -2668,7 +2678,7 @@ class Application:
                         self.emit(
                             "log",
                             f"COUNT: ключей={received_keys}, строк в блоке={block_count}; "
-                            f"всего={total_count}; последний курсор={last_cursor}.",
+                            f"всего={total_count}; последний курсор={format_cursor_for_log(last_cursor)}.",
                         )
                     finished = received_keys < chunk_size
                     write_count_result(output_file, total_count)
@@ -2713,7 +2723,7 @@ class Application:
                     self.emit(
                         "log",
                         f"Выборка: строк={received_rows}; всего={rows_written}; "
-                        f"последний курсор={last_cursor}.",
+                        f"последний курсор={format_cursor_for_log(last_cursor)}.",
                     )
 
                 blocks_completed += 1
@@ -3096,7 +3106,7 @@ class Application:
                 self.emit(
                     "log",
                     f"GROUPED: выбрано ключей={key_count}, учтено ключей={block_count}, "
-                    f"групп всего={rows_written}, последний курсор={last_cursor}.",
+                    f"групп всего={rows_written}, последний курсор={format_cursor_for_log(last_cursor)}.",
                 )
                 if finished:
                     break
@@ -3429,7 +3439,7 @@ class Application:
                     "log",
                     f"{strategy.upper()}: выбрано ключей={key_count}, "
                     f"строк частичного результата={len(block_rows)}, "
-                    f"записей всего={total_count}, последний курсор={last_cursor}.",
+                    f"записей всего={total_count}, последний курсор={format_cursor_for_log(last_cursor)}.",
                 )
                 if finished:
                     break
@@ -3625,7 +3635,7 @@ class Application:
                 atomic_write_json(PROGRESS_PATH, state)
                 self.emit(
                     "log",
-                    f"CUSTOM_CHUNK: строк={len(rows)}, последний курсор={last_cursor}.",
+                    f"CUSTOM_CHUNK: строк={len(rows)}, последний курсор={format_cursor_for_log(last_cursor)}.",
                 )
                 if finished:
                     break
